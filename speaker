@@ -963,6 +963,7 @@ def key_problem(pub):
     if not os.path.exists(pub[:-4]): return 'its private half is not next to it'
     rc, text = run(['ssh-keygen', '-y', '-P', '', '-f', pub[:-4]])
     if rc: return 'it has a passphrase' if 'passphrase' in text else 'ssh-keygen cannot read it'
+    if text.split()[:2] != open(pub).read().split()[:2]: return 'its two halves do not belong together'
 
 
 def new_key():
@@ -972,13 +973,14 @@ def new_key():
     path = f'{d}/invoke_speaker{"" if n == 1 else n}'
     rc, text = run(['mkdir', '-p', '-m', '700', d])
     if not rc: rc, text = run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 'invoke-speaker', '-f', path])
-    if rc: raise Stop(f'the SSH key could not be created: {text.strip()[-200:]}', AGAIN, 'Safe. Nothing was done')
+    if rc: raise Stop(f'the SSH key could not be created: {text.strip()[-200:]}', AGAIN)
     return path + '.pub'
 
 
 def pick_key():
     keys = [k for k in sorted(glob.glob(f'{user.pw_dir}/.ssh/*.pub')) if not key_problem(k)]
-    show('The installation needs an SSH key.', 'It must be of the type ed25519 or ecdsa, and have no passphrase.', '',
+    show('The installation needs an SSH key.', 'It is a small file that lets this computer log in to the speaker. If you don\'t know what that is, create a new one.',
+         'It must be of the type ed25519 or ecdsa, and have no passphrase.', '',
          *[f'{i}  Use {k}' for i, k in enumerate(keys, 1)], f'{len(keys) + 1}  Create a new one', '', 'Or type the path of another key.')
     while True:
         a = input('  Number or path: ').strip()
@@ -1010,7 +1012,6 @@ def main():
     for o in settings.get('protect', []):
         if not o.get('chip'): raise Stop(f'"{o.get("name", "a speaker")}" cannot be protected: its entry in {DATA}/settings.json has no "chip" number, and only that is known before a flash',
                                          'Add the number (the first lines of a backup log show it), or remove the entry. Then run the same command again', 'Safe. Nothing was done')
-    if key_problem(settings.get('key', '')): pick_key()
     known = {}
     for f in sorted(glob.glob(f'{DATA}/*/state.json')):
         s = load(f); known[slug(s['name'])] = s
@@ -1032,6 +1033,7 @@ def main():
     st = known.get(slug(name)) or dict(name=name, done=[])
     save()
     if 'install' not in st['done'] or st.get('flash_started') or {'--flash', '--system'} & set(sys.argv[1:]): ready()
+    if key_problem(settings.get('key', '')): pick_key()
     if st.get('use') not in ('ha', 'solo') and not ('--system' in sys.argv[1:] or 'install' in st['done'] and '--flash' not in sys.argv[1:]): pick_use()
     if st.get('flash_started'):      # first of all, whatever was asked for: finish the flash that stopped
         title = f'{name}   ·   finish the flash'
