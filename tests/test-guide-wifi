@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Part of test-guide: the guide after the flash. Every network command is a stand-in; the real Wi-Fi is not touched."""
+import builtins, contextlib, getpass, importlib.machinery, importlib.util, io, json, os, shutil, sys, tempfile, time
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+T = tempfile.mkdtemp(prefix='test-guide-wifi.'); os.makedirs(f'{T}/bin'); os.makedirs(f'{T}/ap/scripts'); os.makedirs(f'{T}/ap/device/afterparty')
+FAKE = r'''#!/usr/bin/env python3
+import json, os, sys, time
+T = os.environ["FAKE_NET"]; me = os.path.basename(sys.argv[0]); a = sys.argv[1:]
+def load(): return json.load(open(T + "/net.json"))
+def change(**kw):
+    s = load(); s.update(kw); json.dump(s, open(T + "/net.tmp", "w")); os.replace(T + "/net.tmp", T + "/net.json")
+def log(x): open(T + "/log", "a").write(x + "\n")
+s = load(); on_speaker = s["active"] not in (None, "Home")
+log(me + " " + " ".join(a))
+if me == "nmcli":
+    if "list" in a:
+        for n in s["air"]: print(n if "SSID" in a else n + ":FA:F7:10:00:00:01")
+    elif "dev" in a and "status" in a or a[-1:] == ["dev"]: print("wlan9:wifi:" + ("connected" if s["active"] else "disconnected"))
+    elif "--active" in a:
+        first = ("id-of-" if "UUID,TYPE,DEVICE" in a else "") + str(s["active"])
+        if s["active"]: print(first + ":802-11-wireless" + (":wlan9" if "DEVICE" in " ".join(a) else ""))
+    elif "802-11-wireless.ssid" in a: print("My: Wi-Fi 5" if a[-1] == "id-of-Home" else "?")
+    elif "add" in a: change(cons={**s["cons"], a[a.index("con-name") + 1]: a[a.index("ssid") + 1]})
+    elif "delete" in a:
+        c = dict(s["cons"]); gone = c.pop(a[-1], None)
+        if gone is None: sys.exit(10)
+        change(cons=c, active="Home" if s["active"] == a[-1] else s["active"])
+    elif "up" in a:
+        n = a[-1].removeprefix("id-of-") if a[-2] == "uuid" else a[-1]
+        if n != "Home" and s["cons"].get(n) not in s["air"]: sys.exit(4)
+        change(active=n)
+    elif "connect" in a:
+        if a[-1] not in s["air"]: sys.exit(4)
+        change(active=a[-1], cons={**s["cons"], a[-1]: a[-1]})
+    else: sys.exit("fake nmcli: unknown command " + repr(a))
+elif me == "adb":
+    if "id" in a: print("uid=0(root)" if s["root"] and (on_speaker or "192.168.43.1" not in " ".join(a)) else "")
+    elif "distro_version" in " ".join(a): print("Barracuda_rooted_libre-11.1842.0")
+elif me == "ping": sys.exit(0 if on_speaker else 1)
+elif me == "ip":
+    if "neigh" in a: print("10.9.9.9 dev wlan9 lladdr f8:f7:10:ab:cd:ef REACHABLE")
+elif me == "install.sh":
+    log("INSTALL on=" + ("speaker" if on_speaker else "home"))
+    if s["fail"]: sys.exit(1)
+    if "192.168.43.1" in a:
+        for n in (1, 2):      # two restarts: the speaker's network goes away, the laptop falls back to its own
+            air = load()["air"]; change(air=[], active="Home"); time.sleep(.4); change(air=air)
+            t = time.time()
+            while load()["active"] in (None, "Home"):
+                if time.time() - t > 6: log("LOST"); sys.exit(4)
+                time.sleep(.05)
+            log("BACK %d" % n)
+    print("See http://10.9.9.99/\nSpeaker address: 10.9.9.98\nSpeaker address: " + s.get("ends_at", a[a.index("--ip") + 1]) + "\n== Done")
+'''
+for n in ('nmcli', 'adb', 'ping', 'ip', 'nmap', 'ssh', 'curl', '../ap/install.sh', '../ap/scripts/wifi-setup.sh'):
+    open(f'{T}/bin/{n}', 'w').write(FAKE); os.chmod(f'{T}/bin/{n}', 0o755)
+open(f'{T}/ap/device/afterparty/config.example', 'w').write(''.join(f'{k}="x"\n' for k in ('DEVICE_NAME', 'DHCP_HOSTNAME', 'TIMEZONE', 'SERVICE_SPOTIFY', 'SERVICE_AIRPLAY', 'SERVICE_SENDSPIN')))
+os.environ.update(GUIDE_TEST='1', GUIDE_AP=f'{T}/ap', GUIDE_ROOT=f'{T}/ap', GUIDE_DATA=f'{T}/data', GUIDE_SPEED='100', FAKE_NET=T, PATH=f'{T}/bin:' + os.environ['PATH'])
+loader = importlib.machinery.SourceFileLoader('guide', f'{HERE}/speaker')
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
+g.package, g.ready = lambda: 'PACKAGE', lambda: None
+fails = 0
+def check(name, good, why=''):
+    global fails; fails += not good
+    print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({why})'), flush=True)
+def run(use, more=None, net={}, air=('HK Invoke_ABCDEF',), root=True, fail=False, protect=(), active='Home', system='early start'):
+    shutil.rmtree(f'{T}/data', ignore_errors=True); os.makedirs(f'{T}/data/testbox'); open(f'{T}/log', 'w').close()
+    json.dump(dict(air=list(air), root=root, fail=fail, active=active, cons={}, **net), open(f'{T}/net.json', 'w'))
+    open(f'{T}/key.pub', 'w').close(); g.settings.clear()
+    json.dump(dict(key=f'{T}/key.pub', protect=list(protect)), open(f'{T}/data/settings.json', 'w'))
+    json.dump(dict(name='Testbox', chip='TEST', backup='x', use=use, system=system, done=['backup', 'flash'], **(more or {})), open(f'{T}/data/testbox/state.json', 'w'))
+    os.makedirs(f'{T}/data/second'); json.dump(dict(name='Second', chip='OTHER', mac_end='222222', done=['backup', 'flash']), open(f'{T}/data/second/state.json', 'w'))
+    r = type('R', (), {})(); r.password, out = 0, io.StringIO()
+    def secret(prompt=''): r.password += 1; return 'invented'
+    def answer(prompt=''):
+        if 'Name' in prompt: return 'Testbox'
+        return 'YES' if 'YES' in prompt else ''
+    real = builtins.input, getpass.getpass, sys.argv; builtins.input, getpass.getpass, sys.argv = answer, secret, ['speaker']; r.end = 'finished'
+    try:
+        with contextlib.redirect_stdout(out): g.main()
+    except g.Stop as e: r.end = 'STOP: ' + str(e)
+    except Exception as e: r.end = f'CRASH: {e!r}'
+    finally: builtins.input, getpass.getpass, sys.argv = real
+    r.screen, r.log, r.net = out.getvalue(), open(f'{T}/log').read(), json.load(open(f'{T}/net.json'))
+    r.state = json.load(open(f'{T}/data/testbox/state.json')); r.why = f'{r.end[:150]}; password asked {r.password}x'
+    r.home = r.net['active'] == active and not r.net['cons']
+    return r
+try:
+    r = run('ha')
+    check('Home Assistant: installed without asking for a Wi-Fi password', r.end == 'finished' and not r.password and 'install' in r.state['done'], r.why)
+    check('Home Assistant: no Wi-Fi settings sent to the speaker', 'wifi-setup.sh' not in r.log and 'INSTALL' in r.log, r.why)
+    check('Home Assistant: installed over the speaker\'s own network', 'INSTALL on=speaker' in r.log and '--ha' in r.log and '--ip 192.168.43.1' in r.log, r.why)
+    check('Home Assistant: laptop rejoins after both restarts', 'BACK 1' in r.log and 'BACK 2' in r.log and 'LOST' not in r.log, r.why)
+    check('Home Assistant: laptop is back on its own Wi-Fi, nothing left behind', 'INSTALL on=speaker' in r.log and r.home, str(r.net))
+    end = r.screen[r.screen.rfind('Testbox is done'):]
+    check('Home Assistant: the last screen says how to go on there', 'Bluetooth' in end and 'click Add' in end and 'Wi-Fi password' in end, end[:200])
+    r = run('ha', fail=True)
+    check('install fails: laptop is back on its own Wi-Fi', r.end.startswith('STOP') and 'INSTALL on=speaker' in r.log and r.home, r.why)
+    r = run('ha', root=False)
+    check('no access to the speaker: stops, laptop is back on its own Wi-Fi', r.end.startswith('STOP') and 'INSTALL' not in r.log and 'con up' in r.log and not r.password and r.home, r.why)
+    r = run('ha', air=('HK Invoke_ABCDEF', 'HK Invoke_123456'))
+    check('two speakers in setup mode: stops, joins neither', r.end.startswith('STOP: more than one') and 'con up' not in r.log and 'INSTALL' not in r.log, r.why)
+    r = run('ha', protect=[dict(name='Other', chip='OTHER', mac='f8:f7:10:ab:cd:ef')])
+    check('a protected speaker: stops, does not join', r.end.startswith('STOP') and 'protected' in r.end and 'con up' not in r.log and 'INSTALL' not in r.log, r.why)
+    r = run('ha', active=None)
+    check('laptop on a cable, no Wi-Fi in use: works too', r.end == 'finished' and 'INSTALL on=speaker' in r.log and not r.net['cons'], r.why)
+    r = run('ha', system=None)
+    check('speaker still has Harman\'s original system: says so instead of waiting', r.end.startswith('STOP') and '--system' in r.end and 'INSTALL' not in r.log, r.why)
+    r = run('solo')
+    check('on its own: asks for the Wi-Fi password once, as before', r.end == 'finished' and r.password == 1 and 'wifi-setup.sh My: Wi-Fi 5' in r.log and r.home and '--ip 10.9.9.9' in r.log and '--solo' in r.log, r.why)
+    r = run('solo', net=dict(ends_at='10.9.9.23'))      # the stand-in for ssh never lets anyone in, like SSH switched off by the install
+    check('on its own, SSH is off after the install: shows the address the installer named, at once', r.end == 'finished' and 'Web page: http://10.9.9.23/' in r.screen[r.screen.rfind('Testbox is done'):] and r.state['ip'] == '10.9.9.23'
+        and 'ssh ' not in r.log[r.log.rfind('INSTALL'):], r.why)
+    r = run('solo', more=dict(mac_end='abcdef'), air=())
+    check('on its own, already on the Wi-Fi from an earlier try: found there, no password asked', r.end == 'finished' and not r.password and '--ip 10.9.9.9' in r.log, r.why)
+    r = run('ha', more=dict(mac_end='abcdef'), air=('HK Invoke_ABCDEF', 'HK Invoke_123456'))
+    check('two speakers in setup mode, this one known: takes the right one', r.end == 'finished' and 'ssid HK Invoke_ABCDEF' in r.log and 'ssid HK Invoke_123456' not in r.log, r.why)
+    r = run('ha', more=dict(mac_end='abcdef'), air=('HK Invoke_123456',))
+    check('only another speaker in setup mode: not taken for this one', r.end.startswith('STOP') and 'INSTALL' not in r.log and r.state['mac_end'] == 'abcdef', r.why)
+    r = run('ha', root=False, air=('HK Invoke_123456',)); left = r.state
+    r = run('ha', more={k: v for k, v in left.items() if k.startswith('mac')})
+    check('another speaker was there first and gave no access: the right one is taken next time', r.end == 'finished' and r.state['mac_end'] == 'abcdef' and not r.state.get('mac_new'), f'{left} {r.why}')
+    r = run('ha', air=('HK Invoke_222222',))
+    check('the speaker in setup mode is another one from the list: says which', r.end.startswith('STOP') and 'Second' in r.end and 'INSTALL' not in r.log, r.why)
+finally: shutil.rmtree(T)
+sys.exit(1 if fails else 0)

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Part of test-guide: restarting the speaker without buttons, and what the guide says when that fails. The restart code is
+the real one; adb, ssh, network and USB are stand-ins."""
+import builtins, contextlib, importlib.machinery, importlib.util, io, json, os, shutil, sys, tempfile
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+T = tempfile.mkdtemp(prefix='test-guide-restart.')
+for d in ('bin', 'data', 'ap/recon'): os.makedirs(f'{T}/{d}')
+FAKE = r'''#!/usr/bin/env python3
+import json, os, sys
+T = os.environ["FAKE"]; me = os.path.basename(sys.argv[0]); a = sys.argv[1:]; s = json.load(open(T + "/box.json")); c = " ".join(a)
+def restart():
+    if s["helper"] != "ok":      # like the speaker's shell: the wrong name, so no such applet, so the part after && does not run
+        print("devmem: applet not found")
+        if "else echo" in c: print(c.split("else echo ")[1].split(";")[0])
+        return 127
+    if s["comes"]: open(T + "/prompt", "w").close()
+    return 255 if me == "ssh" else 0
+if me == "nmcli":
+    if "--active" in a: print("Home:802-11-wireless:wlan9")
+    elif "list" in a and s["net"]: print("HK Invoke_ABCDEF")
+elif me == "ping": sys.exit(0 if s["net"] else 1)
+elif me == "adb":
+    if a[-1] == "id": print("uid=0(root)" if s["login"] else "error: device offline")
+    elif "push" in a:
+        if s["push"]: print("1 file pushed")
+        else: print("adb: error: failed to copy"); sys.exit(1)
+    elif "devmem" in c: restart()
+elif me == "ssh":
+    if not s["login"]: print("Permission denied"); sys.exit(255)
+    sys.stdin.buffer.read()
+    if "devmem" in c: sys.exit(restart())
+'''
+for n in ('nmcli', 'ping', 'adb', 'ssh', 'pkill', 'nmap', 'ip', 'curl'):
+    open(f'{T}/bin/{n}', 'w').write(FAKE); os.chmod(f'{T}/bin/{n}', 0o755)
+os.environ.update(PATH=f'{T}/bin:' + os.environ['PATH'], FAKE=T, GUIDE_TEST='1', GUIDE_AP=f'{T}/ap', GUIDE_ROOT=f'{T}/ap', GUIDE_DATA=f'{T}/data', GUIDE_SPEED='100')
+loader = importlib.machinery.SourceFileLoader('guide', f'{HERE}/speaker')
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
+g.HERE, g.state_dir = T, f'{T}/data'; g.nap = lambda s: None
+fails = 0
+def check(name, good, why=''):
+    global fails; fails += not good
+    print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({" ".join(str(why).split())[-260:]})'), flush=True)
+class Tool:
+    ready, p = 'READY>', type('P', (), dict(poll=lambda self: None))()
+    def start(self): pass
+    def size(self): return 0
+    def text(self, start=0): return self.ready if os.path.exists(f'{T}/prompt') else ''
+def go(way, usb=None, login=True, helper='ok', push=True, comes=True, net=True, file=True, installed=True):
+    """Try the restart; if it fails, the buttons, which then work. Returns what was shown and how long the attempt took."""
+    r = type('R', (), {})(); out = io.StringIO()
+    json.dump(dict(login=login, helper=helper, push=push, comes=comes, net=net), open(f'{T}/box.json', 'w'))
+    for f in ('prompt', 'data/guide.log', 'data/busybox-arm'):
+        with contextlib.suppress(FileNotFoundError): os.unlink(f'{T}/{f}')
+    if file: open(f'{T}/data/busybox-arm', 'w').write('helper')
+    g.st.clear(); g.st.update(name='Testbox', ip='10.9.9.9', mac_end='abcdef', done=['backup', 'flash'] + (['install'] if installed else []))
+    g.settings.clear(); g.settings['key'] = f'{T}/key.pub'; g.usb = lambda: usb; r.buttons = False
+    def answer(p=''): r.buttons = True; open(f'{T}/prompt', 'w').close(); return ''
+    real, builtins.input, argv, sys.argv = builtins.input, answer, sys.argv, ['speaker', '--system']; t = g.now()
+    try:
+        with contextlib.redirect_stdout(out):
+            start = way(Tool()) if way else None
+            r.took = g.now() - t; r.mark = len(out.getvalue())
+            if start is None: g.boot(Tool())
+    finally: builtins.input, sys.argv = real, argv
+    r.ask = out.getvalue()[r.mark:]; r.log = open(f'{T}/data/guide.log').read()
+    r.plain = r.buttons and 'could not restart the speaker by itself' in r.ask and 'You did nothing wrong' in r.ask and 'Hold reset' in r.ask
+    r.why = f'buttons {r.buttons}, {r.took:.0f} s; {r.ask[:400]}'
+    return r
+try:
+    r = go(g.software_boot, usb='ramdisk', comes=False)
+    check('after the backup, restart fails: says so before asking for the buttons', r.plain, r.why)
+    r = go(g.software_boot)
+    check('speaker was unplugged after the backup: says why it needs the buttons', r.plain and 'USB' in r.ask, r.why)
+    r = go(g.adb_boot, helper='wrong name', installed=False)
+    check('helper file with the wrong name: says the script\'s step failed', r.plain and 'did not work on the speaker' in r.ask, r.why)
+    check('helper file with the wrong name: noticed at once, no 90 seconds of waiting', r.buttons and r.took < 60, r.why)
+    r = go(g.adb_boot, push=False)
+    check('helper file cannot be copied: says so', r.plain and 'copied' in r.ask, r.why)
+    r = go(g.adb_boot, login=False)
+    check('no access over adb: says so', r.plain and 'access' in r.ask, r.why)
+    r = go(g.ssh_boot, login=False)
+    check('no login over SSH: says so, and that this is normal after the install', r.plain and 'log in' in r.ask and 'normal' in r.ask, r.why)
+    r = go(g.ssh_boot, helper='wrong name')
+    check('restart command fails over SSH: says so', r.plain and 'did not work on the speaker' in r.ask, r.why)
+    r = go(g.ssh_boot, file=False)
+    check('helper file missing on this computer: says which', r.plain and 'busybox-arm' in r.ask, r.why)
+    r = go(g.setup_boot, net=False)
+    check('speaker\'s own network does not show up: says so', r.plain and 'network' in r.ask, r.why)
+    r = go(g.setup_boot, helper='wrong name')
+    check('over the speaker\'s own network, restart fails: the reason is the real one', r.plain and 'did not work on the speaker' in r.ask, r.why)
+    check('the reason is in the log too', 'did not work on the speaker' in r.log, r.log)
+    good = [go(w, usb=u) for w, u in ((g.software_boot, 'ramdisk'), (g.adb_boot, None), (g.ssh_boot, None), (g.setup_boot, None))]
+    check('restart works, all four ways: no buttons asked', not any(x.buttons for x in good), [x.why for x in good])
+    go(g.software_boot); r = go(None)
+    check('first start for the backup: asks for the buttons without mentioning a failure', r.buttons and 'by itself' not in r.ask and 'Hold reset' in r.ask, r.why)
+    check('the buttons: every READY screen says power out first, and never to let go of reset too early', 'Never let go of reset' in r.ask and r.ask.count("'READY'") == r.ask.count('Power out first') > 0, r.why)
+    g.st.clear(); g.st.update(name='Testbox', ip='10.9.9.9', done=['backup', 'flash']); g.why.clear()
+    try: got = g.setup_boot(Tool())
+    except KeyError as e: got = repr(e)
+    check('its own network was never seen: the buttons, no crash', got is None and 'not seen' in g.why.get('reason', ''), got)
+finally: shutil.rmtree(T)
+sys.exit(1 if fails else 0)

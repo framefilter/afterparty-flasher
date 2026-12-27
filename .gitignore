@@ -1,0 +1,18 @@
+# Harman's files and everything made from them: never in git
+/firmware
+/build
+*_IMAGE*
+*.zip
+*.img
+busybox-arm
+
+# Your speakers: names, chip numbers, backups, logs (one holds the web password)
+/speakers
+/backup
+/recon
+*.log
+
+# Your copy of Afterparty
+/afterparty
+
+__pycache__/

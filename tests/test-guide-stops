@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Part of test-guide: what the guide says when it stops, and whether running it again gets on. Speaker, USB, network and
+installer are simulated."""
+import ast, builtins, contextlib, fcntl, importlib.machinery, importlib.util, io, json, os, shutil, signal, subprocess, sys, tempfile, threading, time
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+GUIDE = f'{HERE}/speaker'
+T = tempfile.mkdtemp(prefix='test-guide-stops.')
+for d in ('ap/firmware', 'ap/build/image', 'ap/recon', 'ap/device/afterparty', 'bin', 'session', 'data'): os.makedirs(f'{T}/{d}')
+open(f'{T}/ap/device/afterparty/config.example', 'w').write(''.join(f'{k}="x"\n' for k in ('DEVICE_NAME', 'DHCP_HOSTNAME', 'TIMEZONE', 'SERVICE_SPOTIFY', 'SERVICE_AIRPLAY', 'SERVICE_SENDSPIN')))
+open(f'{T}/ap/firmware/83_IMAGE', 'w').write('harman'); open(f'{T}/ap/build/image/83_IMAGE', 'w').write('system'); open(f'{T}/key.pub', 'w').close()
+# the installer: fails or works as FAKE_MODE says, and says like the real one whether it left adb open
+open(f'{T}/ap/install.sh', 'w').write('#!/bin/sh\necho "RUN $*" >> "$FAKE/installs"\n[ "$(cat "$FAKE/mode")" = ok ] && { echo "== Done"; exit 0; }\n'
+    'echo "Web interface password (user admin): firstpass"\nexit 1\n'); os.chmod(f'{T}/ap/install.sh', 0o755)
+for n in ('nmcli', 'pkill', 'pgrep', 'ping', 'adb', 'ssh', 'nmap', 'ip', 'curl'):      # nothing real is ever called
+    open(f'{T}/bin/{n}', 'w').write('#!/bin/sh\necho "$0 $*" >> "$FAKE/leaked"\nexit 1\n'); os.chmod(f'{T}/bin/{n}', 0o755)
+os.environ.update(PATH=f'{T}/bin:' + os.environ['PATH'], GUIDE_TEST='1', GUIDE_AP=f'{T}/ap', GUIDE_ROOT=f'{T}/ap', GUIDE_DATA=f'{T}/data', GUIDE_SPEED='1000', GUIDE_LINK=f'{T}/link', FAKE=T)
+loader = importlib.machinery.SourceFileLoader('guide', GUIDE)
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
+fails = 0
+def check(name, good, why=''):
+    global fails; fails += not good
+    print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({" ".join(str(why).split())[-260:]})'), flush=True)
+
+class Box:      # the simulated speaker: usb state, access over the network, how flash and check go
+    backup = login = True
+    usb, adb, ssh, write, verify, sent, ways = None, True, False, 'ok', 'ok', None, None
+box = Box()
+class Tool:
+    def __init__(self, script, *args, pattern='', ready=''): self.args, self.pattern, self.ready, self.p, self.old, self.out = args, pattern, ready, None, set(), ''
+    def start(self): pass
+    def stop(self): pass
+    def size(self): return 0
+    def log(self): return None
+    def text(self, start=0): return self.out or (g.PROMPT if box.usb == 'rom' else '')
+def send(tool, command):
+    if not command.startswith('l2nand'): return
+    box.sent.append('system' if '--system' in tool.args else 'full')
+    tool.out = 'l2nand -m 83\nblocks erased\n' + ('u2nand succeed' if box.write == 'ok' else 'target device disconnected')
+    if box.write == 'erase failed': tool.out = 'l2nand -m 83\nburn block0, from 0\nerase error\n' + g.PROMPT
+    if box.write == 'refused': tool.out = 'l2nand -m 83\nchecksum error\n' + g.PROMPT
+def run(cmd, logname=None, **kw):
+    c = ' '.join(map(str, cmd))
+    if 'verify-backup' in c: return (0, 'Backup OK') if box.backup else (1, 'damaged')
+    if 'verify-after-flash' in c: return (0, 'OK    mtd10 rootfs') if box.verify == 'ok' else (1, 'ERROR mtd2 post-bootloader\nOK    mtd10 rootfs')
+    if cmd[0] == 'adb': return 0, ('uid=0(root)' if box.adb and cmd[-1] == 'id' else 'Barracuda_rooted_libre-11.1842.0' if box.adb else '')
+    if cmd[0] == 'ssh': return (0 if box.ssh else 255), ''
+    return 0, ''
+def by(way, ok=lambda: True):
+    def f(tool, *a):
+        if not ok(): return None
+        box.ways.append(way); return 0
+    return f
+@contextlib.contextmanager
+def network(ssid): yield
+RealTool, real_session, real_send, real_end, real_run = g.Tool, getattr(g, 'open_session', None), g.send, g.end_sessions, g.run
+g.Tool, g.send, g.run, g.usb, g.wait_ramdisk = Tool, send, run, lambda: box.usb, lambda: setattr(box, 'usb', 'ramdisk')
+g.software_boot, g.boot = by('restart', lambda: box.usb == 'ramdisk'), by('buttons')
+g.ssh_boot, g.setup_boot = by('network', lambda: box.usb is None and box.login), by('setup network', lambda: box.usb is None)
+real_ready = g.ready
+g.ready, g.package, g.fits, g.chip, g.speakers_network, g.end_sessions = lambda: None, lambda: 'PACKAGE', lambda p: True, lambda t: 'TEST', network, lambda: None
+g.open_session = by('open session', lambda: box.usb == 'rom')
+g.setup_net = lambda: ('HK Invoke_ABCDEF', '00:00:00:ab:cd:ef')
+g.addresses = lambda: [('10.9.9.9', '00:00:00:ab:cd:ef')]
+g.follow = lambda *a: True
+def wifi(): g.st['done'].append('wifi'); g.save()
+g.wifi = wifi
+def secret(*a): raise RuntimeError('asked for a password')
+import getpass; getpass.getpass = secret
+
+def guide(*args, answers='YES', name='Testbox', protect=(), **state):
+    """One run of the guide as the user starts it. With state: a speaker in that state; without: go on from the last run."""
+    r = type('R', (), {})(); f = f'{T}/data/testbox/state.json'
+    if state:
+        shutil.rmtree(f'{T}/data'); os.makedirs(f'{T}/data/testbox'); json.dump(dict(key=f'{T}/key.pub', protect=list(protect)), open(f'{T}/data/settings.json', 'w'))
+        json.dump(dict(name='Testbox', chip='TEST', backup='x', mac_end='abcdef', **state), open(f, 'w')); open(f'{T}/installs', 'w').close()
+    box.sent, box.ways, g.children[:], g.state_dir = [], [], [], None; g.st.clear(); g.settings.clear()
+    def answer(p=''): return name if 'Name (' in p else answers if 'YES' in p else '1' if '1 or 2' in p else ''
+    real, out = (builtins.input, sys.argv), io.StringIO(); builtins.input, sys.argv = answer, ['speaker', *args]
+    try:
+        with contextlib.redirect_stdout(out):
+            r.code = g.start() if hasattr(g, 'start') else old_start()
+    except Exception as e: r.code = f'CRASH {e!r}'
+    finally: builtins.input, sys.argv = real
+    r.screen = out.getvalue(); r.last = r.screen[r.screen.rfind('STOPPED'):] if 'STOPPED' in r.screen else ''
+    r.sent, r.ways, r.state = box.sent, box.ways, json.load(open(f)); r.installs = open(f'{T}/installs').read().splitlines()
+    r.why = f'code {r.code}; flashed {r.sent} via {r.ways}; {r.last or r.screen[-200:]}'
+    return r
+def old_start():      # what the old script does at its very end
+    try: g.main()
+    except g.Stop as e: g.show('STOPPED', str(e) + '.', '', f'Log: {g.state_dir}/guide.log'); return 1
+    except KeyboardInterrupt: print('\n\n  Stopped. Run the same command again to continue from here.\n')
+    return 0
+three = lambda s: all(x in s for x in ('What happened:', 'The speaker:', 'What to do now:'))
+FLASHED = dict(done=['backup', 'flash'], use='ha', system='early start')
+
+try:
+    # what is missing on this computer comes first, in one list
+    asked, plain = [], g.run
+    def lacking(cmd, *a, **kw):
+        if 'ready.py' not in str(cmd): return plain(cmd, *a, **kw)
+        asked.append(cmd); return 1, '1. Programs. Install them with:\n   sudo dnf install adb\n2. 83_IMAGE. Download it:\n'
+    g.run, g.ready = lacking, real_ready
+    r = guide(done=[]); check('something missing: the whole list, before any question, the speaker is safe', three(r.last) and 'dnf install adb' in r.last and '83_IMAGE' in r.last
+        and 'Safe. Nothing was written' in r.last and 'How will you use' not in r.screen and not r.ways and not r.sent, r.why)
+    asked.clear(); r = guide(done=['backup', 'flash', 'install'], use='ha', system='early start'); check('a finished speaker: nothing is checked', not asked and r.code == 0, r.why)
+    r = guide(done=['backup'], use='ha', flash_started='full'); check('missing in the middle of a flash: list, "unplug nothing", Afterparty can wait', 'Unplug nothing' in r.last and 'dnf install adb' in r.last
+        and 'Not safe to restart' in r.last and asked and '--flash-only' in asked[-1] and not r.sent, r.why)
+    g.run, g.ready = plain, lambda: None
+
+    # every stop in the script gives its reason and its next step
+    calls = [n for n in ast.walk(ast.parse(open(GUIDE).read())) if isinstance(n, ast.Raise) and isinstance(n.exc, ast.Call) and getattr(n.exc.func, 'id', '') == 'Stop']
+    bare = [n.lineno for n in calls if len(n.exc.args) < 2]
+    check(f'every stop in the script has a reason and a next step', calls and not bare, f'{len(bare)} of {len(calls)} have none, lines {bare[:8]}')
+
+    def fresh(**kw):
+        for k, v in {**dict(usb=None, adb=True, ssh=False, write='ok', verify='ok', backup=True, login=True), **kw}.items(): setattr(box, k, v)
+    mode = lambda m: open(f'{T}/mode', 'w').write(m)
+    mode('ok')
+
+    for use in ('ha', 'solo'):
+        who = 'Home Assistant' if use == 'ha' else 'on its own'
+        fresh(); box.verify = 'bad'; box.usb = 'ramdisk'
+        r = guide(done=['backup'], use=use)
+        check(f'{who}: check after the flash fails: reason, "do not restart", next step', three(r.last) and 'Not safe to restart' in r.last and 'same command again' in r.last, r.why)
+        box.verify = 'ok'; r = guide()
+        check(f'{who}: run again: flashes everything again without buttons, then goes on', r.sent == ['full'] and r.ways == ['restart'] and 'flash' in r.state['done'] and not r.state.get('flash_started') and r.code == 0, r.why)
+    fresh(); box.write = 'bad'; box.usb = 'ramdisk'
+    r = guide(done=['backup'], use='ha')
+    check('flash stops half-way: reason, "do not restart", next step', three(r.last) and 'Not safe to restart' in r.last and 'same command again' in r.last, r.why)
+    box.write, box.usb = 'ok', 'rom'; r = guide()
+    check('run again: goes on in the open session, nothing restarted', r.sent == ['full'] and r.ways == ['open session'] and 'flash' in r.state['done'], r.why)
+    box.usb = 'ramdisk'; box.write = 'bad'; guide(done=['backup'], use='ha'); box.usb = None; box.write = 'ok'; r = guide()
+    check('run again after it was unplugged: with the buttons', r.sent == ['full'] and r.ways == ['buttons'] and 'flash' in r.state['done'], r.why)
+    box.usb = 'ramdisk'; box.write = 'bad'; guide(done=['backup'], use='ha'); r = guide(answers='no')
+    check('run again, but not YES: nothing written, still says do not restart', not r.sent and 'Not safe to restart' in r.screen[-600:] and r.state.get('flash_started'), r.why)
+    fresh(); box.verify = 'bad'; done = ['backup', 'flash', 'install']
+    r = guide('--system', done=done, use='ha', system='early start')
+    check('--system fails: reason, "do not restart", next step', three(r.last) and 'Not safe to restart' in r.last and 'same command again' in r.last, r.why)
+    box.verify = 'ok'; r = guide()
+    check('run again: writes only the system, the installation stays', r.sent == ['system'] and r.ways == ['restart'] and r.state['done'] == done and not r.state.get('flash_started'), r.why)
+    fresh(); r = guide('--flash', answers='no', done=done, use='ha', system='early start')
+    check('--flash, but not YES: the speaker still counts as installed', not r.sent and r.state['done'] == done, r.why)
+
+    for use, state in (('ha', FLASHED), ('solo', dict(done=['backup', 'flash', 'wifi'], use='solo'))):
+        who = 'Home Assistant' if use == 'ha' else 'on its own'
+        fresh(); mode('fail'); r = guide(**state)
+        check(f'{who}: install fails: reason, safe, next step', three(r.last) and 'Safe' in r.last and 'same command again' in r.last and 'open to' in r.last, r.why)
+        mode('ok'); r = guide()
+        check(f'{who}: run again: installs, from the ready-made package', len(r.installs) == 2 and all('--package PACKAGE' in i for i in r.installs) and 'install' in r.state['done'] and r.code == 0, r.why)
+        if use == 'solo': check('on its own: the web password from the first try is still shown', 'firstpass' in r.screen[-900:], r.screen[-300:])
+        mode('fail'); fresh(); guide(**state); mode('ok'); box.adb, box.ssh = False, True; r = guide()
+        check(f'{who}: failed after it had closed adb: run again gets in over SSH', len(r.installs) == 2 and 'install' in r.state['done'], r.why)
+        p = f'{T}/data/testbox/config'; conf = open(p).read() if os.path.exists(p) else ''; off = ('SPOTIFY', 'AIRPLAY') if use == 'ha' else ('SENDSPIN',)
+        check(f'{who}: the second run keeps {" and ".join(off).title()} off, like a first install', len(r.installs) == 2 and all(f'SERVICE_{s}="off"' in conf for s in off), r.why)
+    fresh(); box.adb = False; r = guide(**FLASHED)
+    check('no access to the speaker: reason, safe, next step', three(r.last) and 'Safe' in r.last and not r.installs, r.why)
+    fresh(); real = g.setup_net
+    def broken(): raise ValueError('invented')
+    g.setup_net = broken; r = guide(**FLASHED); g.setup_net = real
+    check('an error in the guide itself: reason, safe, next step', three(r.last) and 'Safe' in r.last and 'invented' in r.last, r.why)
+    fresh(); r = guide(answers='no', **FLASHED)
+    check('stopped by the user before the install: says the speaker is still open', 'open to' in r.screen[-500:] and 'same command again' in r.screen[-500:], r.why)
+    # a flash that stopped, and a mistyped name
+    half = dict(done=['backup'], use='ha', flash_started='full')
+    fresh(); r = guide(name='Tesbtox', answers='no', **half)
+    check('mistyped name after a flash that stopped: names the right one, never says safe', three(r.last) and 'Testbox' in r.last and 'Not safe to restart' in r.last and 'Unplug nothing' in r.last and not r.ways, r.why)
+    fresh(); r = guide(name='Tesbtox', **half)
+    check('the same, answered YES: recognised by its chip, never says safe', three(r.last) and 'this is "Testbox"' in r.last and 'Not safe to restart' in r.last and 'Unplug nothing' in r.last and not r.sent, r.why)
+    fresh(backup=False); r = guide(**half)
+    check('backup damaged in the middle of a flash: the right next step stays', 'Put the undamaged files back' in r.last and 'Unplug nothing' in r.last and 'writes the speaker once more' not in r.last, r.why)
+    fresh(); r = guide('--flash', done=done, use='ha', system='early start')
+    check('--flash: goes on to the install, the speaker is not left open', r.sent == ['full'] and len(r.installs) == 1 and 'install' in r.state['done'], r.why)
+    fresh(login=False); r = guide('--flash', done=done, use='ha', system='early start')
+    check('--flash on an installed speaker with SSH off: straight to the buttons, no waiting for a setup network', r.ways == ['buttons'] and r.sent == ['full'], r.why)
+    check('--flash on an installed speaker: says to connect the USB cable first', 'Connect the speaker' in r.screen and 'BACKUP DONE' not in r.screen, r.screen[:300])
+    fresh(write='refused'); t = time.monotonic(); r = guide('--flash', done=done, use='ha', system='early start'); t = time.monotonic() - t
+    check('the speaker refuses the whole system: said at once, nothing was erased, still installed', 'Nothing was erased' in r.last and 'Not safe' not in r.last and not r.state.get('flash_started') and r.state['done'] == done and t < .5, f'{t:.1f} s; {r.why}')
+    for what, args in (('whole system', ['--flash']), ('system only', ['--system'])):
+        fresh(write='erase failed'); r = guide(*args, done=done, use='ha', system='early start')
+        check(f'{what}: erasing fails before anything counts as erased: never "safe", never "unplug"', three(r.last) and 'Not safe to restart' in r.last and 'Nothing was erased' not in r.last and r.state.get('flash_started'), r.why)
+    fresh(); mode('fail'); r = guide('--flash', done=done, use='ha', system='early start')
+    check('--flash, then the install fails: says to go on without --flash', three(r.last) and 'without --flash' in r.last and 'same command' not in r.last, r.why)
+    mode('ok'); r = guide(); check('the command it named: installs, writes nothing again', not r.sent and len(r.installs) == 2 and 'install' in r.state['done'], r.why)
+    fresh(); r = guide('--flash', answers='no', done=done, use='ha', system='early start')
+    check('--flash, stopped before the write: the same command stays right', 'same command again' in r.screen[-300:] and 'without --flash' not in r.screen, r.why)
+    # a second guide while the first still works
+    fresh(usb='rom'); guide(answers='no', **half)
+    if getattr(g, 'lock', None): g.lock.close(); g.lock = None
+    first = open(f'{T}/data/.lock', 'a'); fcntl.flock(first, fcntl.LOCK_EX); r = guide()
+    check('a second guide while one still works: unplug nothing, touches nothing', three(r.last) and 'still working' in r.last and 'Unplug nothing' in r.last and not r.sent and not r.ways, r.why)
+    first.close(); r = guide(); check('the first one has ended: goes on', r.sent == ['full'] and 'flash' in r.state['done'], r.why)
+    fresh(); r = guide(protect=[dict(name='Other', mac='00:00:00:00:00:01')], **FLASHED)
+    check('protected speaker without a chip number: says so before anything', three(r.last) and 'chip' in r.last and not r.installs and not r.ways, r.why)
+    # the notes about a speaker
+    guide(**FLASHED); g.state_dir = f'{T}/data/testbox'; f = f'{T}/data/testbox/state.json'; before = open(f).read()
+    g.st['endless'] = object()
+    with contextlib.suppress(TypeError): g.save()
+    check('writing the notes breaks off: the old ones are still whole', open(f).read() == before, open(f).read()[-80:]); g.st.clear()
+    open(f, 'w').write(before[:40]); out = io.StringIO(); real, builtins.input = builtins.input, lambda p='': 'Testbox'; argv, sys.argv = sys.argv, ['speaker']; g.state_dir = None
+    with contextlib.redirect_stdout(out): code = g.start()
+    builtins.input, sys.argv = real, argv; s = out.getvalue()
+    check('damaged notes: says it does not know whether the speaker is safe', code == 1 and 'Unknown' in s and 'Safe.' not in s, s[-250:])
+    # closing the terminal
+    def closed(during):
+        g.writing, g.state_dir = during, None; pid = os.fork()
+        if pid: return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        try: signal.signal(signal.SIGHUP, g.hangup); os.kill(os.getpid(), signal.SIGHUP); time.sleep(.05); os._exit(7)
+        except KeyboardInterrupt: os._exit(8)
+        except BaseException: os._exit(9)
+    got = (closed(True), closed(False)) if hasattr(g, 'hangup') else 'the script has no such step'; g.writing = False
+    check('terminal closed: during a flash it goes on, otherwise it cleans up and ends', got == (7, 8), got)
+    def closed_twice():
+        g.writing, g.state_dir = False, None; pid = os.fork()
+        if pid: return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        try:
+            signal.signal(signal.SIGHUP, g.hangup)
+            try: os.kill(os.getpid(), signal.SIGHUP); time.sleep(.05)
+            except KeyboardInterrupt: os.kill(os.getpid(), signal.SIGHUP); time.sleep(.05); os._exit(0)
+        except BaseException: os._exit(9)
+    check('terminal closed, and the signal comes twice: the clean-up finishes', closed_twice() == 0)
+    # the same with a program the guide has started: the check, or a command to the speaker
+    os.makedirs(f'{T}/stub/tools'); open(f'{T}/stub/tools/uboot-send.sh', 'w').write('#!/bin/sh\nsleep .1\n'); os.chmod(f'{T}/stub/tools/uboot-send.sh', 0o755)
+    def closed_while(does):
+        pid = os.fork()
+        if pid: return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        try:
+            os.setsid(); g.state_dir, g.ROOT, g.writing = None, f'{T}/stub', True; signal.signal(signal.SIGHUP, g.hangup)
+            threading.Timer(.04, lambda: os.killpg(0, signal.SIGHUP)).start(); does(); os._exit(0)
+        except BaseException: os._exit(9)
+    def checking():
+        if real_run(['sh', '-c', 'sleep .1; echo fine']) != (0, 'fine\n'): raise ValueError
+    got = [closed_while(checking), closed_while(lambda: real_send(None, 'ramdisk'))]
+    check('terminal closed during the check or a command to the speaker: they finish', got == [0, 0], got)
+    # the open session itself, with real files and a stand-in for the USB tool
+    def usb_boot(where, name='usb_boot'):
+        os.makedirs(where, exist_ok=True); open(f'{where}/{name}', 'w').write('sleep 60 & wait\n')
+        return subprocess.Popen(['sh', f'./{name}'], cwd=where, start_new_session=True)
+    def gone(p):
+        with contextlib.suppress(ProcessLookupError): os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+    usb_tool = usb_boot(f'{T}/session')
+    log = f'{T}/ap/recon/flash-1.log'; os.symlink(f'{T}/session', f'{T}/link'); g.state_dir = None
+    img, sysimg = f'{T}/ap/firmware/83_IMAGE', f'{T}/ap/build/image/83_IMAGE'
+    def session(image, held, *args, usb='rom', prompt=True):
+        if not real_session: return 'the script has no such step'
+        fresh(usb=usb); open(f'{T}/session/.log', 'w').write(log); open(f'{T}/session/83_IMAGE', 'w').write(held)
+        open(log, 'w').write('U-Boot\nerror\n' + (g.PROMPT + ' ' if prompt else 'burning'))
+        tool = RealTool('usb-flash.sh', *args, pattern='flash-*.log', ready=g.PROMPT); tool.old = set(); return real_session(tool, image), tool.log()
+    check('open session: used when the speaker waits at its prompt', session(img, 'harman') == (0, log), session(img, 'harman'))
+    check('open session: not used when it holds a different image', session(img, 'other')[0] is None, session(img, 'other'))
+    check('open session: not used when the speaker is gone or still busy', session(img, 'harman', usb=None)[0] is None and session(img, 'harman', prompt=False)[0] is None)
+    check('open session, system only: gets the current system', session(sysimg, 'older', '--system') == (0, log) and open(f'{T}/session/83_IMAGE').read() == 'system')
+    def finishes():
+        time.sleep(.03); open(log, 'a').write(' burn rootfs'); time.sleep(.06); open(log, 'a').write('\nu2nand succeed\n' + g.PROMPT + ' ')
+    def still_writing():
+        w = threading.Thread(target=finishes); real_text = RealTool.text; begun = []
+        def text(self, start=0):
+            if not begun: begun.append(w.start())
+            return real_text(self, start)
+        RealTool.text = text
+        try: return session(img, 'harman', prompt=False)[0]
+        finally: RealTool.text = real_text; w.join()
+    check('open session: a write that still runs is waited for, not cut off', still_writing() == 0)
+    gone(usb_tool); check('open session: not used when its USB tool has died', session(img, 'harman')[0] is None, session(img, 'harman'))
+    # sending to a session where nobody listens
+    os.makedirs(f'{T}/ap/tools'); shutil.copy(f'{HERE}/tools/uboot-send.sh', f'{T}/ap/tools/'); os.mkfifo(f'{T}/session/console.in'); os.symlink(f'{T}/session', f'{T}/invoke-flash.current')
+    got = []
+    def sending():
+        try: real_send(None, 'l2nand -m 83'); got.append('sent')
+        except g.Stop as e: got.append(e.what)
+    os.environ['TMPDIR'] = T; w = threading.Thread(target=sending, daemon=True); w.start(); w.join(5); del os.environ['TMPDIR']
+    check('nobody takes the write command: says so instead of hanging, and drops the session', got and 'could not send' in got[0] and not os.path.lexists(f'{T}/link'), got or 'hangs')
+    if not got: os.close(os.open(f'{T}/session/console.in', os.O_RDONLY | os.O_NONBLOCK))
+    # ending old sessions: only the tools' own
+    ours, other = usb_boot(f'{T}/invoke-flash.abc123'), usb_boot(f'{T}/other-project', 'usb-flash.sh')
+    editor = subprocess.Popen(['sh', '-c', 'sleep 60; :', f'{T}/ap/tools/usb-flash.sh'], cwd=T, start_new_session=True); path = os.environ['PATH']; os.environ['PATH'] = path.replace(f'{T}/bin:', '')
+    time.sleep(.1); real_end(); time.sleep(.1); got = [p.poll() is None for p in (ours, other, editor)]; os.environ['PATH'] = path
+    for p in (ours, other, editor): gone(p)
+    check('ending old sessions: only the USB tool from its own folder', got == [False, True, True], got)
+    # starting the USB tool
+    open(f'{T}/ap/tools/slow.sh', 'w').write('#!/bin/sh\nsleep .05\necho "Now trigger flashing mode"\nsleep 60\n'); os.chmod(f'{T}/ap/tools/slow.sh', 0o755)
+    given, give, g.give, g.state_dir = [], g.give, lambda p: given.append(os.path.basename(p)), f'{T}/data'
+    tool = RealTool('slow.sh', pattern='x', ready='x'); tool.start(); said = open(f'{T}/data/tool.log').read(); tool.stop(); g.give, g.state_dir = give, None
+    check('starting the USB tool: waits until it listens; its files belong to the user', 'Now trigger' in said and {'recon', 'tool.log'} <= set(given), f'{said!r} {given}')
+    # the backup talks only to this speaker
+    os.makedirs(f'{T}/bin2'); open(f'{T}/bin2/adb', 'w').write('#!/bin/sh\necho "$ANDROID_SERIAL" >> "$FAKE/serial"\nexit 1\n'); os.chmod(f'{T}/bin2/adb', 0o755)
+    os.makedirs(f'{T}/ap/scripts', exist_ok=True); shutil.copy(f'{HERE}/scripts/nand-backup.sh', f'{T}/ap/scripts/')
+    subprocess.run(['bash', f'{T}/ap/scripts/nand-backup.sh'], env=dict(os.environ, PATH=f'{T}/bin2:' + os.environ['PATH']), stdin=subprocess.DEVNULL, capture_output=True)
+    check('the backup talks to this speaker only, whatever else is connected', set(open(f'{T}/serial').read().split('\n')) == {'invokebackup', ''}, open(f'{T}/serial').read())
+    check('the test itself reached no real network or USB command', not os.path.exists(f'{T}/leaked'), open(f'{T}/leaked').read() if os.path.exists(f'{T}/leaked') else '')
+finally: shutil.rmtree(T)
+sys.exit(1 if fails else 0)

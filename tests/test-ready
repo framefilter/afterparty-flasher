@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Tests for scripts/ready.py: a made-up computer (its own PATH, folders and USB rules). No speaker, no network, nothing installed."""
+import base64, glob, hashlib, importlib.util, os, re, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+T = tempfile.mkdtemp(prefix='test-ready.', dir=os.environ.get('TMPDIR', '/var/tmp'))
+ZIP, STOCK = 'Harman.Kardon.INVOKE.Flashing.zip', '83_IMAGE'
+real = all(os.path.exists(f'{HERE}/firmware/{f}') for f in (ZIP, STOCK)) and shutil.which('mksquashfs')
+PROGRAMS = ('adb', 'nmap', 'nmcli', 'socat', 'mksquashfs', 'unsquashfs', 'ssh', 'curl')
+AP = f'{HERE}/afterparty'
+if not os.path.exists(f'{AP}/scripts/verify-release.py'): print('SKIP  is this computer ready: needs a copy of Afterparty'); raise SystemExit(0)
+spec = importlib.util.spec_from_file_location('verify', f'{AP}/scripts/verify-release.py'); v = importlib.util.module_from_spec(spec); spec.loader.exec_module(v)
+SECRET = 12345678901234567890; PUB = v.pack(v.mul(SECRET, v.BASE)); KEY = base64.b64encode(PUB).decode()
+def signed(path, target):
+    """a made-up package with a signature by a key that exists only in this test"""
+    body = os.urandom(5000); open(path, 'wb').write(body)
+    text = f'{v.HEADER}\nversion: v1.0.0\ntarget: {target}\nsha256: {hashlib.sha256(body).hexdigest()}\n'
+    r = v.pack(v.mul(777, v.BASE)); k = int.from_bytes(hashlib.sha512(r + PUB + text.encode()).digest(), 'little') % v.L
+    open(path + '.sig', 'w').write(text + 'signature: ' + base64.b64encode(r + ((777 + k * SECRET) % v.L).to_bytes(32, 'little')).decode() + '\n')
+lines = []
+def check(name, good, why=''): lines.append(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({why[-400:]!r})'))
+def skip(name): lines.append('SKIP  ' + name)
+
+class Computer:
+    def __init__(self, name, lack=(), files=(ZIP, STOCK), rules=True, packages=(('afterparty-v1.0.0-invoke.tar.gz', 'invoke'),), afterparty=True, wifi=True, squash='4.7.4', distro='ID=fedora'):
+        self.d = d = f'{T}/{name}'
+        for x in ('bin', 'root/firmware', 'root/scripts', 'root/tools', 'data', 'rules'): os.makedirs(f'{d}/{x}')
+        for f in ('scripts/ready.py', 'tools/build-image.py', 'tools/mkramdisk.py', 'tools/99-invoke-marvell.rules'):
+            if os.path.exists(f'{HERE}/{f}'): shutil.copy(f'{HERE}/{f}', f'{d}/root/{f}')
+        for p in PROGRAMS:
+            if p not in lack: self.program(p, 'exit 0')
+        os.symlink(shutil.which('cat'), f'{d}/bin/cat')
+        if 'nmcli' not in lack: self.program('nmcli', 'case "$*" in *general*) echo running;; *) echo ethernet' + ('; echo wifi;;' if wifi else ';;') + ' esac')
+        for p in ('mksquashfs', 'unsquashfs'):
+            if p not in lack: self.program(p, f'[ "$1" != -version ] || {{ echo "{p} version {squash} (2025/01/01)"; exit 0; }}\n' + (f'exec {shutil.which(p)} "$@"' if shutil.which(p) else 'exit 1'))
+        for f in files:
+            if os.path.exists(f'{HERE}/firmware/{f}'): os.symlink(f'{HERE}/firmware/{f}', f'{d}/root/firmware/{f}')
+        if rules: shutil.copy(f'{HERE}/tools/99-invoke-marvell.rules', f'{d}/rules/')
+        if afterparty:
+            for x in ('dist', 'docs', 'scripts'): os.makedirs(f'{d}/ap/{x}')
+            open(f'{d}/ap/install.sh', 'w').close(); shutil.copy(f'{AP}/scripts/verify-release.py', f'{d}/ap/scripts/')
+            open(f'{d}/ap/docs/release-key.pub', 'w').write('# a comment\n' + KEY + '\n')
+            for name, target in packages: signed(f'{d}/ap/dist/{name}', target)
+        open(f'{d}/os-release', 'w').write(distro + '\n')
+    def program(self, name, text):
+        open(f'{self.d}/bin/{name}', 'w').write(f'#!/bin/sh\n{text}\n'); os.chmod(f'{self.d}/bin/{name}', 0o755)
+    def run(self, *args):
+        env = dict(PATH=f'{self.d}/bin', HOME=self.d, READY_RULES=f'{self.d}/rules', READY_OS=f'{self.d}/os-release', TMPDIR=T)
+        r = subprocess.run([sys.executable, f'{self.d}/root/scripts/ready.py', f'{self.d}/root', f'{self.d}/ap', f'{self.d}/data', *args],
+                           env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        return r.returncode, r.stdout
+sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest() if os.path.exists(p) else None
+
+def nothing_there():
+    c = Computer('bare', lack=PROGRAMS, files=(), rules=False, afterparty=False); rc, out = c.run()
+    want = ('dnf install', 'android-tools', 'nmap', 'NetworkManager', 'socat', 'squashfs-tools', ZIP, STOCK, 'HKHacking/releases/tag/HarmanFlash',
+            'HKHacking/releases/tag/StockRoot', 'udev', 'Afterparty')
+    check('bare computer: everything missing in one list', rc == 1 and all(w in out for w in want), f'{rc} {[w for w in want if w not in out]} {out}')
+    check('bare computer: nothing was downloaded or made', not os.listdir(f'{c.d}/root/firmware') and not os.path.exists(f'{c.d}/root/build') and not os.listdir(f'{c.d}/data'), out)
+    check('one install command, not several', out.count('dnf install') == 1, out)
+def debian():
+    rc, out = Computer('debian', lack=('adb', 'socat'), files=(), distro='ID=linuxmint\nID_LIKE="ubuntu debian"').run()
+    check('Debian and its relatives: apt, with their package names', rc == 1 and 'apt install adb socat' in out and 'dnf install' not in out, out)
+def other():
+    rc, out = Computer('other', lack=('adb',), files=(), distro='ID=somethingelse').run()
+    check('unknown Linux: names the program, no made-up command', rc == 1 and 'adb' in out and ' install ' not in out, out)
+def old_squashfs():
+    rc, out = Computer('old', squash='4.5.1', files=()).run()
+    check('squashfs-tools too old: says so', rc == 1 and '4.6' in out and '4.5.1' in out, out)
+def no_wifi():
+    rc, out = Computer('nowifi', wifi=False, files=()).run()
+    check('computer without Wi-Fi: says so', rc == 1 and 'Wi-Fi' in out, out)
+def package():
+    ok = Computer('good', files=()); rc, out = ok.run(); check('a good package: nothing said about Afterparty', 'Afterparty' not in out, out)
+    c = Computer('nopackage', files=(), packages=()); rc, out = c.run()
+    check('no package: says so, and never mentions building', rc == 1 and 'package' in out and not re.search(r'build\.sh|docker|podman|\bgo\b', out, re.I), out)
+    rc, out = c.run('--flash-only'); check('finishing a flash does not wait for Afterparty', 'Afterparty' not in out, out)
+    p = glob.glob(f'{ok.d}/ap/dist/*.gz')[0]
+    with open(p, 'ab') as f: f.write(b'x')
+    rc, out = ok.run(); check('changed package: refused', rc == 1 and 'not genuine' in out, out)
+    rc, out = Computer('otherdevice', files=(), packages=(('afterparty-v1.0.0-invoke.tar.gz', 'other'),)).run(); check('package for another device: refused', rc == 1 and 'not genuine' in out, out)
+    rc, out = Computer('two', files=(), packages=tuple((f'afterparty-v1.0.{i}-invoke.tar.gz', 'invoke') for i in (0, 1))).run(); check('two packages: asks to keep one', rc == 1 and 'Keep only' in out, out)
+def space():
+    rc, out = Computer('with space', files=(ZIP, STOCK) if real else ()).run()
+    if real: check('a folder with a space in its name: ready', rc == 0, out)
+    else: skip('a folder with a space in its name: ready')
+def damaged():
+    c = Computer('damaged', files=())
+    for f in (ZIP, STOCK): open(f'{c.d}/root/firmware/{f}', 'w').write('half a download')
+    rc, out = c.run()
+    check('damaged downloads: refused, nothing unpacked', rc == 1 and out.count('not the right file') == 2 and not os.path.exists(f'{c.d}/root/firmware/extracted'), out)
+def ready():
+    names = ('both files there: unpacks, builds and is ready', 'the flashing tool is complete', 'the helper for restarting is the known one',
+             'the changed system is the one that ran on a speaker', 'second run: ready, and nothing made again', 'damaged tool and system: made again', 'a system made by an older version: made again')
+    if not real: [skip(n) for n in names]; return
+    c = Computer('ready'); rc, out = c.run(); r = f'{c.d}/root'; tool = f'{r}/firmware/extracted/flashing/marvell_flash_tool'
+    img, box = f'{r}/build/image/83_IMAGE', f'{c.d}/data/busybox-arm'
+    check(names[0], rc == 0, f'{rc} {out}')
+    check(names[1], all(os.path.exists(f'{tool}/{f}') for f in ('usb_boot', 'bcm_erom.bin.usb', 'bootloader.img', 'drm_erom.img', 'sysinit.img', '06_IMAGE', '07_IMAGE', '08_IMAGE', '09_IMAGE', '81_IMAGE', '82_IMAGE')))
+    check(names[2], sha(box) == '5fc83ab6cd37841b8d73e07bf3cd8af47ae5af56c93fe085b2db91e0d1f4207b')
+    check(names[3], sha(img) == '3e49d66380668344dcd048006533dbe9e66f1e2fa06dac175827d40f98109c85', str(sha(img)))
+    if rc: [check(n, False, 'not ready') for n in names[4:]]; return
+    made = (img, box, f'{tool}/usb_boot'); when = [os.stat(p).st_mtime_ns for p in made]
+    rc, out = c.run(); check(names[4], rc == 0 and when == [os.stat(p).st_mtime_ns for p in made], f'{rc} {out}')
+    good = [sha(p) for p in made]
+    for p in made:
+        with open(p, 'r+b') as f: f.seek(os.path.getsize(p) // 2); b = f.read(1); f.seek(-1, 1); f.write(bytes([b[0] ^ 1]))
+    rc, out = c.run(); check(names[5], rc == 0 and good == [sha(p) for p in made], f'{rc} {out}')
+    with open(f'{r}/tools/build-image.py', 'a') as f: f.write('# a newer version\n')
+    t = os.stat(img).st_mtime_ns; rc, out = c.run(); check(names[6], rc == 0 and os.stat(img).st_mtime_ns != t, f'{rc} {out}')
+try:
+    with ThreadPoolExecutor(4) as pool:
+        for job in [pool.submit(f) for f in (ready, nothing_there, debian, other, old_squashfs, no_wifi, package, space, damaged)]:
+            try: job.result()
+            except Exception as e: check('the test itself', False, repr(e))
+finally: shutil.rmtree(T)
+print('\n'.join(lines)); sys.exit(any(l.startswith('FEHLER') for l in lines))

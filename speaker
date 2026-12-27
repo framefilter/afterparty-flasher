@@ -1,0 +1,1049 @@
+#!/usr/bin/env python3
+"""Guide for a Harman Kardon Invoke: backup, flash, Wi-Fi, install. One instruction at a time.
+
+    sudo ./speaker
+
+Works for any speaker (asks for its name), remembers where it stopped, and moves on by itself when it sees a step
+finish. Nothing is written to the speaker before you type YES. Progress and logs: speakers/<name>/.
+
+speakers/settings.json (optional, private to this computer):
+    "key"      SSH public key to install with; asked for once if missing
+    "protect"  speakers this script must refuse: [{"name": ..., "chip": ..., "mac": ...}]
+"""
+import contextlib, fcntl, filecmp, glob, json, os, pwd, re, shutil, signal, subprocess, sys, tempfile, threading, time, zlib
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.environ.get('GUIDE_ROOT', HERE)                    # flashing tools, Harman's files, the changed system
+AP = os.environ.get('GUIDE_AP', f'{HERE}/afterparty')        # your copy of Afterparty: only what the README lists is used from it
+DATA = os.environ.get('GUIDE_DATA', f'{HERE}/speakers')
+USBSYS = os.environ.get('GUIDE_SYS', '/sys/bus/usb/devices')
+TEST = 'GUIDE_TEST' in os.environ
+SPEED = float(os.environ.get('GUIDE_SPEED', '1'))
+PROMPT = 'MV88DE3100|>'
+LINK = os.environ.get('GUIDE_LINK', '/tmp/invoke-flash.current') if TEST else '/tmp/invoke-flash.current'
+
+user = pwd.getpwnam(os.environ.get('SUDO_USER') or pwd.getpwuid(os.getuid()).pw_name)
+AS_USER = {} if TEST or os.getuid() else dict(user=user.pw_uid, group=user.pw_gid,
+                                              extra_groups=os.getgrouplist(user.pw_name, user.pw_gid))
+ENV = dict(os.environ, AFTERPARTY_LANG='en', HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+           XDG_RUNTIME_DIR=f'/run/user/{user.pw_uid}')
+children = []
+
+
+AGAIN = 'Run the same command again. It goes on from here'
+UNTOUCHED = 'Safe. Nothing was written to it'
+
+
+class Stop(Exception):
+    """The guide cannot go on: what happened, the one next step and, where the guide's own notes would give the wrong
+    answer (a different speaker is connected), whether the speaker is safe. more: lines shown below that."""
+    def __init__(self, what, todo, safe=None, more=()): super().__init__(what, todo); self.what, self.todo, self.safe, self.more = what, todo, safe, more
+    def __str__(self): return f'{self.what}. {self.todo}'
+
+
+UNKNOWN = 'Unknown. If it was being flashed, leave its power and USB connected'
+
+
+def safety(s=None):
+    """Is the speaker safe as it is now? From what the guide has noted down, so every stop gives the same answer."""
+    s = st if s is None else s
+    if not s: return UNKNOWN
+    done = s.get('done', [])
+    if s.get('flash_started'): return 'Not safe to restart. Leave power and USB connected: its memory is not finished or not confirmed'
+    if 'install' in done: return 'Safe. It is installed and starts normally'
+    if 'flash' in done:
+        return 'Safe, it starts normally. But it is open to anyone on its network until the install is finished: unplug it if you stop here'
+    return UNTOUCHED
+
+
+reflashed = False
+def command(todo):
+    """Once --flash has written the speaker, the same command would write it again."""
+    return todo.replace('the same command again', 'the command again without --flash') if reflashed else todo
+
+
+def stopped(what, todo, safe=None, more=()):
+    if st.get('flash_started') and not safe:      # what would be right at any other time must not make anyone unplug it now
+        todo = 'Unplug nothing. ' + ('Run the same command again: it writes the speaker once more' if todo.startswith('Unplug') or todo == AGAIN else todo)
+    show('STOPPED', f'What happened:   {what}.', f'The speaker:     {safe or safety()}.', f'What to do now:  {command(todo)}.', *(['', *more] if more else []),
+         *(['', f'Log: {state_dir}/guide.log'] if state_dir else []))
+
+
+def nap(s): time.sleep(s / SPEED)
+def now(): return time.monotonic() * SPEED
+
+
+# ---- screen
+def show(big, *small):
+    if not TEST: print('\033[2J\033[H', end='')
+    print(f'\n  \033[2m{title}\033[0m\n')
+    for line in big.split('\n'): print(f'  \033[1m{line}\033[0m')
+    print()
+    for line in small: print(f'  {line}')
+    print(flush=True)
+    note('screen: ' + big.replace('\n', ' / '))
+
+
+def enter(text='Press Enter when done.'):
+    input(f'\n  {text} ')
+
+
+def yes(question):
+    return input(f'\n  {question} Type YES: ').strip().upper() == 'YES'
+
+
+FONT = {c: r.split('/') for c, r in (x.split('=') for x in (
+    'A=.#./#.#/###/#.#/#.# B=##./#.#/##./#.#/##. C=.##/#../#../#../.## D=##./#.#/#.#/#.#/##. E=###/#../##./#../### '
+    'F=###/#../##./#../#.. G=.##/#../#.#/#.#/.## H=#.#/#.#/###/#.#/#.# I=###/.#./.#./.#./### J=..#/..#/..#/#.#/.#. '
+    'K=#.#/#.#/##./#.#/#.# L=#../#../#../#../### M=#...#/##.##/#.#.#/#...#/#...# N=#..#/##.#/#.##/#..#/#..# '
+    'O=.#./#.#/#.#/#.#/.#. P=##./#.#/##./#../#.. Q=.#./#.#/#.#/.#./..# R=##./#.#/##./#.#/#.# S=.##/#../.#./..#/##. '
+    'T=###/.#./.#./.#./.#. U=#.#/#.#/#.#/#.#/### V=#.#/#.#/#.#/#.#/.#. W=#...#/#...#/#.#.#/##.##/#...# X=#.#/#.#/.#./#.#/#.# '
+    'Y=#.#/#.#/.#./.#./.#. Z=###/..#/.#./#../### 0=###/#.#/#.#/#.#/### 1=.#./##./.#./.#./### 2=##./..#/.#./#../### '
+    '3=##./..#/.#./..#/##. 4=#.#/#.#/###/..#/..# 5=###/#../##./..#/##. 6=.##/#../###/#.#/### 7=###/..#/.#./.#./.#. '
+    '8=###/#.#/###/#.#/### 9=###/#.#/###/..#/##.').split())}
+
+
+def huge(big, small=''):
+    """Fill the whole window with one instruction in letters readable from arm's length."""
+    cols, rows = shutil.get_terminal_size()
+    body = []
+    for line in big.split('\n'):
+        for scale in (2, 1):
+            art = ['  '.join(''.join(('█' if c == '#' else ' ') * scale for c in FONT.get(ch, ['..'] * 5)[r])
+                             for ch in line) for r in range(5)]
+            if len(art[0]) < cols: break
+        else: art = [line]
+        body += [*art, '']
+    body += [small]
+    top = max(0, (rows - len(body)) // 2)
+    lines = [''] * top + body
+    lines += [''] * (rows - 1 - len(lines))
+    if TEST: print(f'[{big!r} {small}]')
+    else: print(f'\033[H\033[1m' + '\n'.join(l.center(cols)[:cols] for l in lines) + '\033[0m', end='', flush=True)
+    if not re.search(r'\n\d+$', big): note('screen: ' + big.replace('\n', ' '))
+
+
+# ---- state and logging
+def note(text):
+    if state_dir:
+        with open(f'{state_dir}/guide.log', 'a') as f: f.write(f'{time.strftime("%F %T")} {text}\n')
+        give(f'{state_dir}/guide.log')
+
+
+def give(path):
+    if AS_USER: os.chown(path, user.pw_uid, user.pw_gid)
+
+
+def save():
+    store(f'{state_dir}/state.json', st)
+
+
+def store(path, data):
+    """All or nothing: after a power cut the old file is there, or the new one, never half of it."""
+    with open(path + '.new', 'w') as f: json.dump(data, f, indent=1); f.flush(); os.fsync(f.fileno())
+    give(path + '.new'); os.replace(path + '.new', path)
+    d = os.open(os.path.dirname(path), os.O_RDONLY)
+    try: os.fsync(d)
+    finally: os.close(d)
+
+
+def load(path):
+    try: return json.load(open(path))
+    except ValueError: raise Stop(f'the guide\'s notes about a speaker are damaged: {path}',
+                                  'Leave the speaker as it is. The last lines of guide.log in the same folder say how far it was', UNKNOWN)
+
+
+# ---- one guide at a time
+lock = None
+def only_one():
+    """A guide whose window was closed during a flash goes on unseen. A second one must not touch the speaker then."""
+    global lock
+    if lock: return      # held until this process ends
+    f = open(f'{DATA}/.lock', 'a'); give(f'{DATA}/.lock')
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.close(); raise Stop('the guide is still working, in another window or in one that was closed',
+                              'Unplug nothing. Go on in the other window. If it is closed, wait a few minutes, then run the same command again',
+                              'It may be being written right now. Leave its power and USB connected')
+    lock = f
+
+
+# ---- not to be interrupted
+writing = False
+def hangup(sig, frame):
+    """The terminal was closed, or the computer shuts down. During a flash go on without a screen; otherwise clean up and end."""
+    null = os.open(os.devnull, os.O_RDWR)
+    for fd in (0, 1, 2): os.dup2(null, fd)
+    os.close(null); note(f'signal {sig}' + (' during the flash: going on' if writing else ': ending'))
+    if writing: return
+    for s in (signal.SIGHUP, signal.SIGTERM): signal.signal(s, signal.SIG_IGN)      # bash sends it twice: let the clean-up finish
+    raise KeyboardInterrupt
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    global writing
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN); writing = True
+    try: yield
+    finally: writing = False; signal.signal(signal.SIGINT, old)
+
+
+def run(cmd, logname=None, **kw):
+    """Run as the normal user in the Afterparty folder; returns (exit code, output)."""
+    r = subprocess.run(cmd, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=writing, **AS_USER, **kw)      # during a flash: out of reach when the window closes
+    if logname:
+        with open(f'{state_dir}/{logname}', 'w') as f: f.write(r.stdout)
+        give(f'{state_dir}/{logname}')
+    return r.returncode, r.stdout
+
+
+# ---- USB
+def usb():
+    """'flash' = flashing mode (boot ROM, version 0.02), 'rom' = boot ROM on an ordinary start or a later boot stage
+    (0.01), 'ramdisk' = backup system."""
+    for d in glob.glob(f'{USBSYS}/*/idVendor'):
+        try:
+            i = open(d).read().strip() + ':' + open(d[:-6] + 'Product').read().strip()
+            if i == '18d1:0d02': return 'ramdisk'
+            if i == '1286:8174': return 'flash' if open(d[:-8] + 'bcdDevice').read().strip() == '0002' else 'rom'
+        except OSError: continue
+    return None
+
+
+class Tool:
+    """usb-ramboot.sh / usb-flash.sh, running as root before the power goes in."""
+    def __init__(self, script, *args, pattern, ready):
+        self.cmd, self.pattern, self.ready, self.p = [f'{ROOT}/tools/{script}', *args], pattern, ready, None
+
+    def start(self):
+        if self.p and self.p.poll() is None: return
+        self.old = set(glob.glob(f'{ROOT}/recon/{self.pattern}'))      # never read an earlier run's log
+        os.makedirs(f'{ROOT}/recon', exist_ok=True); give(f'{ROOT}/recon')
+        out = open(f'{state_dir}/tool.log', 'ab'); give(f'{state_dir}/tool.log'); before = out.tell()
+        self.p = subprocess.Popen(self.cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                  start_new_session=True)
+        children.append(self.p)
+        t = now()      # it copies files first; only then does it listen on USB
+        while self.p.poll() is None and now() - t < 120:
+            with open(f'{state_dir}/tool.log', 'rb') as f:
+                f.seek(before)
+                if b'Now trigger flashing mode' in f.read(): nap(1); break
+            time.sleep(.1 / SPEED)
+        if self.p.poll() is not None: raise Stop(f'{os.path.basename(self.cmd[0])} ended right away',
+                                                 f'Read the last lines of {state_dir}/tool.log, they say why. Then run the same command again')
+
+    def log(self):
+        new = set(glob.glob(f'{ROOT}/recon/{self.pattern}')) - self.old
+        return max(new, key=os.path.getmtime) if new else None
+
+    def size(self): return os.path.getsize(self.log()) if self.log() else 0
+
+    def text(self, start=0):
+        if not self.log(): return ''
+        with open(self.log(), 'rb') as f:
+            f.seek(start); return f.read().replace(b'\0', b'').decode('latin1')
+
+    def stop(self):
+        if self.p and self.p.poll() is None:
+            os.killpg(self.p.pid, signal.SIGTERM)
+            try: self.p.wait(5)
+            except subprocess.TimeoutExpired: os.killpg(self.p.pid, signal.SIGKILL)
+        if self.log(): give(self.log())
+
+
+why = {}      # why the last restart without buttons failed; boot() tells the user
+
+
+def no_restart(reason, final=False):
+    """Note why a restart without buttons failed (final: trying again would not help). Returns None, like the restarts do."""
+    note(f'restart without buttons failed: {reason}'); why.update(reason=reason, final=final)
+
+
+BROKEN = 'the restart command of this script did not work on the speaker'
+SILENT = 'the restart command was sent, but the speaker did not come up in USB mode'
+
+
+def software_boot(tool):
+    """With the backup system still running, restart the speaker into USB mode without buttons. This is what
+    /usr/sbin/reboot_usb.sh in the vendor's ramdisk does. Returns the log position, or None if it did not work."""
+    if usb() != 'ramdisk': return no_restart('the speaker is not connected over USB with its backup system running')
+    show('Restarting the speaker into USB mode ...', 'Nothing to do. Don\'t touch the speaker.')
+    tool.start(); start = tool.size()
+    try: run(['adb', '-s', 'invokebackup', 'shell', '/bin/busybox devmem 0xF7FE1404 8 0x3; /bin/reboot'], timeout=15)
+    except subprocess.TimeoutExpired: pass          # the connection just goes away
+    t, last = now(), 'ramdisk'
+    while now() - t < 60:
+        if tool.ready in tool.text(start): note('software restart into USB mode: worked'); return start
+        if usb() != last: last = usb(); note(f'usb: {last}')
+        time.sleep(.05 / SPEED)
+    return no_restart(SILENT)
+
+
+def boot(tool):
+    """Get the speaker into flashing mode; returns when U-Boot is running. Needs no keyboard: it watches USB and says
+    after every power-up whether the speaker is in flashing mode, so holding and timing can be tried freely."""
+    tool.start(); reason = why.get('reason'); why.clear()
+    if reason:
+        show('This computer could not restart the speaker by itself.\nNow it needs the buttons.', 'You did nothing wrong.',
+             f'Reason: {reason}.', '', 'You may unplug the power now, even if an earlier screen said not to.')
+        enter('Press Enter to see how.')
+    show('Unplug the speaker\'s power. Leave its USB connected.',
+         'Then, as often as it takes, without touching the keyboard:', '',
+         '  1. Hold reset.', '  2. Plug in the power.', '  3. Press mic-off 4 times.', '',
+         'The screen says whether it was the right mode. In the right mode, keep holding until it says LET GO.',
+         'Never let go of reset while the power is in, until it says LET GO: that can delete what is installed on the speaker.')
+    enter('Press Enter to begin.')
+    start, tries, right, last, gone, until = tool.size(), 0, False, None, None, 0
+    huge('READY', 'Power out first. Then hold reset, plug in, press mic-off 4 times.')
+    while True:
+        if tool.ready in tool.text(start):
+            note(f'try {tries}: worked')
+            huge('LET GO\nIT WORKED', 'Leave power and USB connected.'); nap(5)
+            return start
+        if tool.p.poll() is not None:
+            note('the flashing tool ended; starting it again'); tool.start(); start = tool.size()
+        state = usb()
+        if state != last:
+            note(f'usb: {state}')
+            if state == 'flash' and not right:
+                tries += 1; right = True
+                note(f'try {tries}: right mode')
+                huge('RIGHT MODE\nKEEP HOLDING', 'Keep reset held until this says LET GO.')
+            elif state == 'rom' and not right:      # let go while the system starts, Harman's own reset would delete everything installed
+                tries += 1; until = now() + 8
+                note(f'try {tries}: wrong mode')
+                huge('WRONG MODE\nUNPLUG', 'It started normally. Unplug first, then let go of reset.')
+            last, gone = state, now()
+        if right and state is None and now() - gone > 12:
+            right, until = False, now() + 8
+            note(f'try {tries}: right mode, but it did not get through')
+            huge('IT DROPPED\nUNPLUG', 'The boot did not finish. Unplug first, then let go of reset.')
+        if until and now() > until:
+            until = 0
+            huge('READY', 'Power out first. Then hold reset, plug in, press mic-off 4 times.')
+        time.sleep(.05 / SPEED)
+
+
+def refuse(kind, value):
+    """Stop if this is a speaker the owner has protected in settings.json (value: chip number, or the end of the MAC)."""
+    plain = lambda v: v.replace(':', '').lower()
+    for other in settings.get('protect', []):
+        if other.get(kind) and plain(other[kind]).endswith(plain(value)):
+            raise Stop(f'this is "{other.get("name", "a protected speaker")}", which is protected',
+                       'Unplug it, connect the right speaker and run the same command again', 'Safe. Nothing was changed on it')
+
+
+def chip(text):
+    m = re.findall(r'OTP/ULT:\s*([0-9A-Fa-f]{16})', text)
+    if not m: raise Stop('the speaker did not tell its chip number', 'Unplug its power, then run the same command again')
+    refuse('chip', m[-1])
+    return m[-1].upper()
+
+
+def wait_ramdisk():
+    t = now()
+    while usb() != 'ramdisk':
+        if now() - t > 120: raise Stop('the backup system did not come up within 2 minutes', 'Unplug its power, then run the same command again')
+        time.sleep(.5 / SPEED)
+    nap(4)
+
+
+# ---- the four steps
+def backup():
+    tool = Tool('usb-ramboot.sh', 'backup', pattern='uboot-*-backup.log', ready='U-Boot 20')
+    start = boot(tool)
+    c = chip(tool.text(start))
+    for other in glob.glob(f'{DATA}/*/state.json'):
+        o = load(other)
+        if o.get('chip') == c and o['name'] != st['name']:
+            raise Stop(f'this is "{o["name"]}", not "{st["name"]}"', f'Run the same command again and type the name {o["name"]}' if not o.get('flash_started') else
+                       f'Unplug nothing. Run the same command again and type the name {o["name"]}', safety(o))
+    st['chip'] = c; save()
+    wait_ramdisk()
+    before = set(glob.glob(f'{ROOT}/backup/*'))
+    with open(f'{state_dir}/backup.log', 'w') as out:
+        p = subprocess.Popen([f'{ROOT}/scripts/nand-backup.sh'], cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
+                             stdout=out, stderr=out, start_new_session=True, **AS_USER)
+        children.append(p); shown = -1
+        while p.poll() is None:
+            new = set(glob.glob(f'{ROOT}/backup/*')) - before
+            pct = min(99, sum(os.path.getsize(f) for d in new for f in glob.glob(f'{d}/*.bin')) * 100 // 545000000)
+            if pct != shown:
+                shown = pct; show(f'BACKING UP   {pct} %', 'Nothing to do. Leave power and USB connected.')
+            time.sleep(2 / SPEED)
+    give(f'{state_dir}/backup.log')
+    text = open(f'{state_dir}/backup.log').read()
+    new = set(glob.glob(f'{ROOT}/backup/*')) - before
+    if p.returncode or 'Backup OK' not in text or len(new) != 1:
+        raise Stop(f'the backup failed (see {state_dir}/backup.log)', 'Run the same command again. It makes a new backup')
+    rc, _ = run(['sh', '-c', 'cd "$1" && sha256sum -c --quiet SHA256SUMS', 'sh', *new])
+    if rc: raise Stop('the backup\'s checksums do not match', 'Run the same command again. It makes a new backup')
+    old = new.pop(); st['backup'] = f'{ROOT}/backup/{slug(st["name"])}-{os.path.basename(old)}'
+    os.rename(old, st['backup'])
+    st['done'].append('backup'); save(); tool.stop()
+
+
+def ready():
+    """Before anything is asked of the speaker: does this computer have all it takes? Everything missing in one list."""
+    show('Checking this computer ...', 'The first time this also unpacks Harman\'s files and builds the system. Nothing to do.')
+    flash_only = ['--flash-only'] if st.get('flash_started') else []
+    rc, out = run([sys.executable, f'{ROOT}/scripts/ready.py', ROOT, AP, DATA, *flash_only], 'ready.log')
+    if rc: raise Stop('this computer does not have everything yet', 'Get what is listed here, then run the same command again', more=out.splitlines())
+
+
+def package():
+    """The ready-made Afterparty package. scripts/ready.py has checked that there is exactly one and that its signature is good."""
+    found = glob.glob(f'{AP}/dist/afterparty-*-invoke.tar.gz')
+    if len(found) != 1: raise Stop('the Afterparty package is missing', 'Run the same command again. It says what to do')
+    return found[0]
+
+
+def need_system():
+    """Every speaker gets the system that starts Afterparty without waiting for Wi-Fi (tools/build-image.py). Home Assistant
+    needs that; on its own it does no harm: the music services wait for an address by themselves."""
+    img = f'{ROOT}/build/image/83_IMAGE'
+    if not os.path.exists(img) or not fits(img):
+        raise Stop('the changed system is missing or damaged', f'Build it with {ROOT}/tools/build-image.py, then run the same command again')
+    return img
+
+
+def check_backup():
+    show('Checking the backup once more ...')
+    rc, out = run(['python3', f'{ROOT}/scripts/verify-backup.py', st['backup']], 'verify-backup.log')
+    if not rc and 'Backup OK' in out and not run(['sh', '-c', 'cd "$1" && sha256sum -c --quiet SHA256SUMS', 'sh', st['backup']])[0]: return
+    if st['done'] == ['backup'] and not st.get('flash_started'):      # still as Harman shipped it: a new backup is as good
+        st['done'] = []; save(); raise Stop('the backup on this computer is damaged', 'Run the same command again. It makes a new backup')
+    raise Stop('the backup on this computer is damaged', f'Put the undamaged files back into {st["backup"]}, then run the same command again')
+
+
+def end_sessions():
+    """End what is left of an earlier flash on this computer."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in usb_tools():
+            with contextlib.suppress(ProcessLookupError, PermissionError): os.kill(pid, sig)
+        t = time.monotonic()
+        while usb_tools() and time.monotonic() - t < 3: time.sleep(.05)
+
+
+def usb_tools(work=None):
+    """Process numbers of the flashing tools running from one of their own work folders (work: only from this one)."""
+    found = []
+    for d in glob.glob('/proc/[0-9]*'):
+        try: cwd, args = os.readlink(f'{d}/cwd').removesuffix(' (deleted)'), open(f'{d}/cmdline', 'rb').read().split(b'\0')
+        except OSError: continue
+        if not (cwd == work if work else re.fullmatch(r'invoke-(flash|usbboot)\.\w{6}', os.path.basename(cwd))): continue
+        names = [os.path.basename(a.decode(errors='replace')) for a in args[:2]]
+        if 'usb_boot' in names or not work and {'usb-flash.sh', 'usb-ramboot.sh'} & set(names): found.append(int(d[6:]))
+    return found
+
+
+def open_session(tool, img):
+    """After a flash that stopped half-way the speaker often still waits at U-Boot's prompt and the session on this computer
+    is still open. Use it: nothing has to be restarted. Returns None if there is none, or it is not for this image."""
+    work = os.path.realpath(LINK)
+    if usb() not in ('rom', 'flash') or not os.path.exists(f'{work}/.log') or not os.path.exists(f'{work}/83_IMAGE'): return None
+    if not usb_tools(work): note('the earlier session has no flashing tool any more'); return None
+    log = open(f'{work}/.log').read().strip()
+    tool.old = set(glob.glob(f'{ROOT}/recon/{tool.pattern}')) - {log}
+    size, t, told = -1, now(), False
+    while (not (text := tool.text()).rstrip().endswith(PROMPT) and 'target device disconnected' not in text[-300:]
+           and usb_tools(work) and now() - t < 120):      # a write that still runs: never cut it off
+        if tool.size() != size: size, t = tool.size(), now()
+        elif not told and now() - t > 5: told = True; show('Looking whether the earlier flash is still running ...', 'Unplug nothing. Nothing to do.')
+        time.sleep(1 / SPEED)
+    if not tool.text().rstrip().endswith(PROMPT): return None
+    if '--system' in tool.cmd:      # the system may have been built anew since then
+        shutil.copyfile(img, f'{work}/83_IMAGE.new'); os.replace(f'{work}/83_IMAGE.new', f'{work}/83_IMAGE')
+    if not filecmp.cmp(img, f'{work}/83_IMAGE', shallow=False): return None
+    note('the earlier flash session is still open: using it'); return 0
+
+
+def back_in(tool, img):
+    """An unfinished flash: get U-Boot back. The open session, else a restart from the backup system, else the buttons."""
+    start = open_session(tool, img)
+    if start is None: end_sessions(); start = software_boot(tool)
+    if start is None: start = boot(tool)
+    return start
+
+
+def right_speaker(text):
+    if (c := chip(text)) == st['chip']: return
+    other = next((o for o in map(load, glob.glob(f'{DATA}/*/state.json')) if o.get('chip') == c), None)
+    if other and other.get('flash_started'):
+        raise Stop(f'this is "{other["name"]}", not "{st["name"]}"', f'Unplug nothing. Run the same command again and type the name {other["name"]}', safety(other))
+    raise Stop('this is not the speaker that was backed up', f'Unplug it, connect "{st["name"]}" and run the same command again',
+               safety(other) if other else 'Safe. This guide has not written to it')
+
+
+def connect_usb():
+    """A finished speaker usually has no USB cable to this computer."""
+    show('Connect the speaker\'s USB to this computer.', 'Leave its power on. It may restart by itself. If not, you will need the buttons: the next screens show how.')
+    enter('Press Enter when it is connected.')
+
+
+def flash():
+    """Writes everything. Also finishes an earlier flash that stopped."""
+    global reflashed
+    unfinished = st.get('flash_started')
+    ran = '--flash' in sys.argv[1:] or unfinished == 'full, had run'      # the speaker was in use since its backup
+    check_backup()
+    system, image = need_system(), f'{ROOT}/build/image/83_IMAGE.full'      # Harman's complete image with the changed system in it
+    rc, out = run(['python3', f'{ROOT}/tools/build-image.py', '--join', system, '-o', image], 'join-image.log')
+    if rc: raise Stop(f'the image could not be put together (see {state_dir}/join-image.log)', f'Build the system again with {ROOT}/tools/build-image.py, then run the same command again')
+    if unfinished: show('The last flash did not finish.\nNext: write it once more.', 'Unplug nothing.', 'The install comes straight after.')
+    elif 'install' in st['done']:
+        connect_usb(); show('Next: flash everything again.', 'This also removes what is installed. The install comes straight after.', 'Leave power and USB connected.')
+    else: show('BACKUP DONE. Next: flash.', 'This writes the changed system to the speaker.',
+         'Wi-Fi and the install come straight after, so its open root access is closed again.',
+         'Leave power and USB connected: the laptop can then restart the speaker by itself, without buttons.',
+         'If you stop here, run the same command later. It then needs the buttons once more.')
+    if not yes(f'Flash "{st["name"]}" now?'): raise KeyboardInterrupt
+    note('user typed YES to flash')
+    tool = Tool('usb-flash.sh', '--full', pattern='flash-*.log', ready=PROMPT)
+    if unfinished: start = back_in(tool, image)
+    else:
+        start = software_boot(tool)
+        if start is None and ran:
+            if 'install' in st['done']: tool.start(); start = ssh_boot(tool)      # it is on your Wi-Fi: no setup network to wait for
+            else: start = setup_boot(tool)
+        if start is None: start = boot(tool)
+    right_speaker(tool.text(start))
+    with uninterrupted():
+        start, before = tool.size(), dict(st)
+        st['flash_started'] = 'full, had run' if ran else 'full'; st['done'] = ['backup']; st.pop('install_started', None); save()
+        send(tool, 'l2nand -m 83')
+        shown, last, t = None, 0, now()
+        while 'u2nand succeed' not in (text := tool.text(start)):
+            part = len(set(re.findall(r'burn (\w[\w-]*),', text)))
+            if part != shown:
+                shown = part; show(f'FLASHING   part {part} of 9', 'DO NOT UNPLUG ANYTHING.')
+            if len(text) != last: last, t = len(text), now()
+            ended = text.rstrip().endswith(PROMPT.strip()) and 'l2nand' in text and now() - t > 5
+            if ended and not re.search('burn |blocks erased', text) and not unfinished:      # "burn block0" comes before the first erase
+                st.clear(); st.update(before); save()
+                raise Stop('the speaker refused the new system. Nothing was erased', 'Unplug its power and USB, then plug the power back in. It works as before')
+            if ended or 'target device disconnected' in text or now() - t > 600:
+                raise Stop('the flash stopped before it finished', AGAIN)
+            time.sleep(1 / SPEED)
+        show('FLASHED. Checking it ...', 'DO NOT UNPLUG ANYTHING.')
+        send(tool, 'ramdisk'); wait_ramdisk()
+        rc, out = run([f'{ROOT}/scripts/verify-after-flash.sh', st['backup'], image], 'verify-after-flash.log')
+        if rc or 'ERROR' in out or not re.search(r'OK +mtd10 rootfs', out):
+            raise Stop(f'the check after flashing found a problem (see {state_dir}/verify-after-flash.log)', AGAIN)
+    st.pop('flash_started'); st['system'] = 'early start'; st['done'].append('flash')
+    save(); tool.stop(); reflashed = '--flash' in sys.argv[1:]
+    if unfinished: end_sessions()
+    show('FLASH OK', 'Unplug the speaker\'s power AND its USB.')
+    enter()
+    show('Plug the power back in.', 'No buttons. It starts normally now.')
+    enter()
+
+
+def ssh_boot(tool):
+    """Restart the installed, running speaker into USB mode over SSH: the same register write as software_boot. The
+    vendor's busybox (from the backup ramdisk) goes to /tmp for it, because the installed one has no devmem."""
+    box = f'{DATA}/busybox-arm'
+    if not os.path.exists(box): return no_restart(f'a helper file is missing on this computer: {box}', final=True)
+    if not st.get('ip'): return no_restart('the speaker\'s address is not known')
+    show('Restarting the speaker into USB mode ...', 'Nothing to do. Don\'t touch the speaker.')
+    start = tool.size()
+    ssh = ['ssh', '-i', settings['key'][:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
+           '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=2',
+           '-o', f'HostKeyAlias={st.get("key_alias") or st["ip"]}', f'root@{st["ip"]}']
+    for cmd, data in (('mkdir -p /tmp/v; cat > /tmp/v/busybox; chmod 700 /tmp/v/busybox', open(box, 'rb').read()),
+                      ('sync; /tmp/v/busybox devmem 0xF7FE1404 8 0x3 && /bin/reboot', b'')):
+        try: r = subprocess.run([*ssh, cmd], input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV,
+                                timeout=25, **AS_USER)
+        except subprocess.TimeoutExpired: continue      # the connection just goes away
+        note(f'ssh: exit {r.returncode} {r.stdout.decode(errors="replace").strip()[:120]}')
+        if r.returncode == 255 and data: return no_restart('this computer could not log in to the speaker. That is normal while its SSH is off, as it is after the install')
+        if r.returncode not in (0, 255): return no_restart('the helper file could not be copied to the speaker' if data else BROKEN, final=not data)
+    t, last = now(), None
+    while now() - t < 90:
+        if tool.ready in tool.text(start): note('restart from the running system into USB mode: worked'); return start
+        if usb() != last: last = usb(); note(f'usb: {last}')
+        time.sleep(.05 / SPEED)
+    return no_restart(SILENT)
+
+
+def adb_boot(tool):
+    """The same over adb, for a flashed speaker on which Afterparty does not run yet (port 5555 is open there)."""
+    dev, start, box = '192.168.43.1:5555', tool.size(), f'{DATA}/busybox-arm'
+    if not os.path.exists(box): return no_restart(f'a helper file is missing on this computer: {box}', final=True)
+    def adb(*a, t=15):
+        try: rc, out = run(['adb', *a], timeout=t)
+        except subprocess.TimeoutExpired: return None
+        return None if rc and 'push' in a else out
+    for _ in range(10):
+        adb('disconnect', dev); adb('connect', dev)
+        if 'uid=0' in (adb('-s', dev, 'shell', 'id') or ''): break
+        nap(4)
+    else: return no_restart('the speaker gives this computer no access')
+    show('Restarting the speaker into USB mode ...', 'Nothing to do. Don\'t touch the speaker.')
+    adb('-s', dev, 'shell', 'mkdir -p /tmp/v')      # the file must be called busybox, or it looks for an applet of that name
+    if adb('-s', dev, 'push', box, '/tmp/v/busybox', t=40) is None:
+        return no_restart('the helper file could not be copied to the speaker')
+    out = adb('-s', dev, 'shell', 'chmod 700 /tmp/v/busybox; sync; if /tmp/v/busybox devmem 0xF7FE1404 8 0x3; then /bin/reboot; else echo RESTART-FAILED; fi')
+    note(f'adb: {(out or "connection gone").strip()[:120]}')
+    if 'RESTART-FAILED' in (out or ''): return no_restart(BROKEN, final=True)
+    t = now()
+    while now() - t < 90:
+        if tool.ready in tool.text(start): note('restart over adb into USB mode: worked'); return start
+        time.sleep(.05 / SPEED)
+    return no_restart(SILENT)
+
+
+def setup_boot(tool):
+    """Reflash of a speaker that runs Afterparty but is on no Wi-Fi: log in over its own setup network and restart it into
+    USB mode. No buttons. Returns None if it did not work within 6 minutes; the buttons are the way then."""
+    con = 'invoke-flash-tmp'
+    home, dev = home_wifi(); why.clear()
+    if not st.get('mac_end'): return no_restart('this computer has not seen the speaker\'s own network yet')
+    if not dev: return no_restart('this computer is not on Wi-Fi, and the speaker can only be reached that way')
+    tool.start()
+    show('Connect the speaker to the laptop by USB.\nThen unplug its power, wait 10 seconds, plug it back in.',
+         'No buttons. The rest runs by itself; this takes about 2 minutes.', 'The laptop leaves your Wi-Fi for a moment.')
+    t, old, start = now(), dict(ip=st.get('ip')), None
+    try:
+        nap(40)
+        while now() - t < 360 and start is None and not why.get('final'):
+            seen = [x for x in nmcli('-t', '-f', 'SSID', 'dev', 'wifi', 'list', '--rescan', 'yes').splitlines()
+                    if x.lower().startswith('hk invoke_') and x.lower().endswith(st['mac_end'][-6:].lower())]
+            if not seen: nap(4); continue
+            nmcli('con', 'delete', con)
+            nmcli('con', 'add', 'type', 'wifi', 'ifname', dev, 'con-name', con, 'ssid', seen[0], 'connection.autoconnect', 'no',
+                  'ipv4.method', 'manual', 'ipv4.addresses', '192.168.43.77/24', 'ipv4.never-default', 'yes', 'ipv6.method', 'disabled')
+            nmcli('-w', '20', 'con', 'up', con)
+            if subprocess.run(['ping', '-c1', '-W3', '192.168.43.1'], stdout=subprocess.DEVNULL).returncode: nap(5); continue
+            st['ip'] = '192.168.43.1'; start = adb_boot(tool) if 'install' not in st['done'] and '--system' in sys.argv[1:] else ssh_boot(tool)
+    finally:
+        st['ip'] = old['ip']; nmcli('con', 'delete', con); nmcli('-w', '30', 'con', 'up', 'uuid', home)
+    if start is None and not why: no_restart('this computer could not get into the speaker\'s own network')
+    return start
+
+
+def home_wifi():
+    """The Wi-Fi connection this computer uses now: its id number (names can be ambiguous or have colons) and the device."""
+    for l in nmcli('-t', '-f', 'UUID,TYPE,DEVICE', 'con', 'show', '--active').splitlines():
+        if ':802-11-wireless:' in l: return l.split(':')[0], l.split(':', 2)[2]
+    return None, None
+
+
+def nmcli(*a): return subprocess.run(['nmcli', *a], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+
+def system_flash():
+    """Write only the changed system image (tools/build-image.py) to a finished speaker. Settings stay."""
+    img = f'{ROOT}/build/image/83_IMAGE'
+    unfinished = st.get('flash_started')
+    if 'flash' not in st['done']: raise Stop('this speaker is not flashed yet', 'Run the command again without --system')
+    if not os.path.exists(img) or not fits(img): raise Stop('the new system is missing or damaged', f'Build it with {ROOT}/tools/build-image.py, then run the same command again')
+    check_backup()
+    if unfinished: show('The last flash did not finish.\nNext: write it once more.', 'Unplug nothing.')
+    elif 'install' in st['done']: connect_usb()
+    if not yes(f'Write the new system to "{st["name"]}" now?'): raise KeyboardInterrupt
+    note('user typed YES to the system flash')
+    tool = Tool('usb-flash.sh', '--system', pattern='flash-*.log', ready=PROMPT)
+    if unfinished: start = back_in(tool, img)
+    else:
+        end_sessions(); tool.start()
+        start = ssh_boot(tool) if 'install' in st['done'] else setup_boot(tool)
+        if start is None: start = boot(tool)
+    right_speaker(tool.text(start))
+    note('USB recovery confirmed: right speaker, U-Boot answers')
+    write_system(tool, img, blank=bool(unfinished))
+    if unfinished: end_sessions()
+
+
+def write_system(tool, img, blank=False):
+    with uninterrupted():
+        start = tool.size(); st['flash_started'] = 'system'; save()
+        show('FLASHING', 'DO NOT UNPLUG ANYTHING.')
+        send(tool, 'l2nand -m 83')
+        last, t = 0, now()
+        while 'u2nand succeed' not in (text := tool.text(start)):
+            if len(text) != last: last, t = len(text), now()
+            ended = text.rstrip().endswith(PROMPT.strip()) and 'l2nand' in text and now() - t > 5
+            if ended and not re.search('burn |blocks erased', text) and not blank:      # blank: erased by an earlier try
+                st.pop('flash_started'); save()
+                raise Stop('the speaker refused the new system. Nothing was erased', 'Unplug its power and USB, then plug the power back in. It works as before')
+            if ended or 'target device disconnected' in text or now() - t > 300:
+                raise Stop('the flash stopped after it had begun', AGAIN)
+            time.sleep(1 / SPEED)
+        show('FLASHED. Checking it ...', 'DO NOT UNPLUG ANYTHING.')
+        send(tool, 'ramdisk'); wait_ramdisk()
+        rc, out = run([f'{ROOT}/scripts/verify-after-flash.sh', st['backup'], img], 'verify-system-flash.log')
+        note('check after the system flash: exit %d; %s' % (rc, '; '.join(l.strip()[:60] for l in out.splitlines() if 'ERROR' in l) or 'no errors'))
+        if rc or 'ERROR' in out or not re.search(r'OK +mtd10 rootfs', out):
+            raise Stop(f'the check after flashing found a difference (see {state_dir}/verify-system-flash.log)', AGAIN)
+    st.pop('flash_started'); st['system'] = 'early start'; save(); tool.stop()
+    show('FLASH OK', 'Unplug the speaker\'s power AND its USB. Then plug only the power back in. No buttons.',
+         *([] if 'install' in st['done'] else ['Then run the command again without --system: the install comes next.']))
+    note('finished')
+
+
+def fits(img):
+    """Check a system-only image the way U-Boot reads it: one entry (rootfs), data right after the entries, CRC."""
+    d = open(img, 'rb').read(); n = int.from_bytes(d[28:32], 'little'); size = int.from_bytes(d[80:88], 'little')
+    data = d[64 + 64 * n:64 + 64 * n + size]
+    return (n == 1 and d[64:80].rstrip(b'\0') == b'rootfs' and len(data) == size and data[:4] == b'hsqs'
+            and zlib.crc32(data) == int.from_bytes(d[88:92], 'little'))
+
+
+def send(tool, command):
+    env = {k: v for k, v in os.environ.items() if k != 'ALLOW_FULL_ERASE'}
+    try: r = subprocess.run([f'{ROOT}/tools/uboot-send.sh', command], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, start_new_session=writing, timeout=(300 if command == 'ramdisk' else 30) / (SPEED if TEST else 1))
+    except subprocess.TimeoutExpired:      # nobody reads at the other end: this session is dead, the next run must not use it
+        with contextlib.suppress(FileNotFoundError): os.unlink(LINK)
+        note(f'U-Boot <- {command}: nobody took it'); raise Stop(f'could not send "{command}" to the speaker', AGAIN)
+    note(f'U-Boot <- {command}: exit {r.returncode} {r.stderr.strip()}')
+    if r.returncode: raise Stop(f'could not send "{command}" to the speaker', AGAIN)
+
+
+def nm(*a):
+    r = subprocess.run(['nmcli', *a], capture_output=True, text=True); return r.returncode, r.stdout
+
+
+SETUP_IP = '192.168.43.1'      # every speaker's address in its own setup network
+
+def setup_net():
+    """Wait for the speaker's own setup network. Returns its name and the speaker's MAC address.
+    It counts as this speaker's only once it let us in (mac_new is gone then): it may be another one's."""
+    if st.pop('mac_new', None): st.pop('mac_end', None)
+    show('Waiting for the speaker\'s setup network ...', 'Nothing to do. This can take a few minutes.')
+    t = now()
+    while True:
+        seen = dict(re.findall(r'^(HK Invoke_[0-9A-F]{6}):((?:[0-9A-F]{2}:){5}[0-9A-F]{2})$',
+                    nm('-t', '-e', 'no', '-f', 'SSID,BSSID', 'dev', 'wifi', 'list', '--rescan', 'yes')[1], re.M))
+        if mine := {k: v for k, v in seen.items() if k[-6:].lower() == st.get('mac_end')}: seen = mine      # known from before: only this one
+        elif st.get('mac_end'): seen = {}
+        if len(seen) == 1: break
+        if len(seen) > 1: raise Stop(f'more than one speaker is in setup mode: {", ".join(seen)}', 'Unplug the other one, then run the same command again')
+        if now() - t > 900: raise Stop('the speaker\'s setup network did not show up within 15 minutes',
+                                      'Unplug the speaker\'s power, plug it back in, then run the same command again')
+        nap(5)
+    ap, bssid = seen.popitem(); refuse('mac', ap[-6:])
+    for o in map(load, glob.glob(f'{DATA}/*/state.json')):
+        if o.get('mac_end') == ap[-6:].lower() and not o.get('mac_new') and o['name'] != st['name']:
+            raise Stop(f'the speaker in setup mode is "{o["name"]}", not "{st["name"]}"', f'Unplug it, start "{st["name"]}" and run the same command again', safety(o))
+    if not st.get('mac_end'): st['mac_end'], st['mac_new'] = ap[-6:].lower(), True
+    save()
+    # the setup network's name ends with the last half of the speaker's own MAC; its first half without the "local" bit
+    b = bssid.split(':'); mac = ':'.join([f'{int(b[0], 16) & 0xfd:02x}', *b[1:3], *(ap[-6:][i:i + 2] for i in (0, 2, 4))]).lower()
+    note(f'MAC address: {mac}')
+    return ap, mac
+
+def wifi():
+    if st.get('mac_end') and find(once=True): st['done'].append('wifi'); save(); return      # an earlier try got it onto the Wi-Fi
+    ap, mac = setup_net()
+    show(f'The speaker\'s MAC address:  {mac}', 'If you want it to have a fixed address, reserve one in your router now.',
+         'Take all the time you need. Nothing is waiting.', '',
+         'Then put this computer on the Wi-Fi the speaker should use.')
+    enter('Press Enter to continue.')
+    back, _ = home_wifi()
+    home = nm('-e', 'no', '-g', '802-11-wireless.ssid', 'con', 'show', 'uuid', back)[1].rstrip('\n') if back else None      # the network's name, not the connection's
+    if not home: raise Stop('this computer is not on Wi-Fi', 'Connect it to the Wi-Fi the speaker should use, then run the same command again')
+    import getpass
+    show(f'Wi-Fi for the speaker: {home}', 'The laptop leaves its network for about a minute, then comes back by itself.',
+         'The password is used once for the speaker. It is not saved or shown.')
+    pw = getpass.getpass(f'  Password for {home}: ')
+    show(f'Setting up Wi-Fi on {ap} ...', 'Nothing to do.')
+    fd, path = tempfile.mkstemp(dir=None if TEST else ENV['XDG_RUNTIME_DIR'])
+    try:
+        os.write(fd, pw.encode() + b'\n'); os.close(fd); give(path)
+        # exit 0: it joins your Wi-Fi now. Exit 3: it moved its setup network to your Wi-Fi's channel first; join it again
+        # and send the same settings once more.
+        for turn in range(1, 5):
+            for _ in range(8):
+                nm('dev', 'wifi', 'list', '--rescan', 'yes')
+                if nm('dev', 'wifi', 'connect', ap)[0] == 0: break
+                nap(4)
+            else: raise Stop(f'this computer could not join {ap}', AGAIN)
+            nap(3)
+            if turn > 2:      # not needed so far: tell the speaker's setup library that we are back
+                web = ['curl', '-sk', '-m', '8', '-w', ' %{http_code}']
+                rc, out = run([*web, '-d', 'CMD=RECONNECT_ACK', 'https://192.168.43.1/goform/HandleCommand'])
+                note(f'confirmed the channel switch: exit {rc}, answer "{out.strip()[:80]}"')
+                nap(5)
+            rc, out = run([f'{AP}/scripts/wifi-setup.sh', home, '--pass-file', path], f'wifi-setup-{turn}.log')
+            note(f'Wi-Fi settings sent, round {turn}: exit {rc}')
+            if rc != 3: break
+            show(f'Setting up Wi-Fi on {ap} ...', 'It switched channel. Joining it again. Nothing to do.')
+            nap(8)
+    finally:
+        os.unlink(path); nm('con', 'delete', 'id', ap)
+        for _ in range(6):
+            if nm('con', 'up', 'uuid', back)[0] == 0: break
+            nap(5)
+    if rc: raise Stop(f'the speaker did not take the Wi-Fi settings (see {state_dir}/wifi-setup-{turn}.log)', AGAIN)
+    find()
+    st['done'].append('wifi'); save()
+
+
+def active_wifi():
+    """Name of the Wi-Fi connection this computer uses now, or None."""
+    for l in nm('-t', '-f', 'NAME,TYPE,DEVICE', 'con', 'show', '--active')[1].splitlines():
+        if ':802-11-wireless:' in l: return l.rsplit(':', 2)[0].replace('\\:', ':')
+    return None
+
+@contextlib.contextmanager
+def speakers_network(ssid):
+    """This computer on the speaker's own network, for as long as the block runs. The network goes away at every restart of
+    the speaker, and the computer then falls back to its usual Wi-Fi: a second thread joins again as soon as it is back.
+    Afterwards the usual Wi-Fi is up again, whatever happened."""
+    dev = next((l.split(':')[0] for l in nm('-t', '-f', 'DEVICE,TYPE', 'dev', 'status')[1].splitlines()
+                if l.split(':')[1:2] == ['wifi']), None)
+    if not dev: raise Stop('this computer has no Wi-Fi, and the install goes over the speaker\'s own network', 'Turn Wi-Fi on, then run the same command again')
+    con, home, over = 'invoke-setup-tmp', home_wifi()[0], threading.Event()
+    def join(): return nm('-w', '20', 'con', 'up', con)[0] == 0
+    def keep():
+        while not over.wait(3 / SPEED):
+            if active_wifi() == con: continue
+            if ssid in nm('-t', '-e', 'no', '-f', 'SSID', 'dev', 'wifi', 'list', '--rescan', 'yes')[1].splitlines() and not over.is_set():
+                note('joined the speaker\'s network again' if join() else 'could not join the speaker\'s network yet')
+    helper = threading.Thread(target=keep, daemon=True)
+    nm('con', 'delete', 'id', con)
+    try:
+        nm('con', 'add', 'type', 'wifi', 'ifname', dev, 'con-name', con, 'ssid', ssid, 'connection.autoconnect', 'no',
+           'ipv4.method', 'manual', 'ipv4.addresses', '192.168.43.77/24', 'ipv4.never-default', 'yes', 'ipv6.method', 'disabled')
+        for _ in range(8):
+            if join(): break
+            nap(4); nm('dev', 'wifi', 'list', '--rescan', 'yes')
+        else: raise Stop(f'this computer could not join {ssid}', AGAIN)
+        helper.start()
+        yield
+    finally:
+        over.set()
+        if helper.ident: helper.join()
+        nm('con', 'delete', 'id', con)
+        for _ in range(6 if home else 0):
+            if nm('-w', '30', 'con', 'up', 'uuid', home)[0] == 0: break
+            nap(5)
+
+def adb_root(ip):
+    """True if adb gives a root shell there and the firmware is the one we flashed."""
+    try:
+        run(['adb', 'connect', f'{ip}:5555'], timeout=30)
+        if 'uid=0' not in run(['adb', '-s', f'{ip}:5555', 'shell', 'id'], timeout=30)[1]: return False
+        fw = run(['adb', '-s', f'{ip}:5555', 'shell', 'cat /etc/distro_version'], timeout=30)[1].strip()
+    except subprocess.TimeoutExpired: return False
+    if 'rooted_libre-11.1842' not in fw: raise Stop(f'the speaker does not run the firmware this guide wrote, but "{fw}"', 'Run the command again with --flash')
+    note(f'root over adb at {ip}, firmware {fw}'); return True
+
+def ssh_root(ip):
+    """True if the speaker lets us in over SSH with a host key we know: an earlier install got that far and has closed adb."""
+    if not st.get('install_started'): return False
+    for alias in dict.fromkeys(a for a in (st.get('key_alias'), st.get('ip')) if a):
+        rc, _ = run(['ssh', '-i', settings['key'][:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
+                     '-o', 'StrictHostKeyChecking=yes', '-o', f'HostKeyAlias={alias}', f'root@{ip}', 'true'])
+        if rc == 0: note(f'root over SSH at {ip}: an earlier install got that far'); return True
+    return False
+
+
+def install_ha():
+    """With Home Assistant: install over the speaker's own network. Home Assistant puts it on the Wi-Fi afterwards."""
+    if st.get('system') != 'early start':
+        raise Stop('this speaker has Harman\'s original system, which cannot start Afterparty without Wi-Fi', 'Run the command again with --system')
+    ap, mac = setup_net()
+    show('Next: install Afterparty.', f'The speaker\'s MAC address:  {mac}',
+         'If you want it to have a fixed address, reserve one in your router now. Take all the time you need.', '',
+         'The install takes about 10-15 minutes and restarts the speaker twice. Nothing for you to do.',
+         'This computer uses the speaker\'s own network for that time: no internet. It comes back by itself.')
+    if not yes('Install now?'): raise KeyboardInterrupt
+    note('user typed YES to install')
+    show('Joining the speaker\'s own network ...', 'Nothing to do.')
+    with speakers_network(ap):
+        t = now()
+        while not adb_root(SETUP_IP) and not ssh_root(SETUP_IP):
+            if now() - t > 180: raise Stop('the speaker gives no access over its own network',
+                                              'Unplug its power, plug it back in, then run the same command again')
+            nap(5)
+        st.pop('mac_new', None); st['ip'], st['key_alias'] = SETUP_IP, 'afterparty-speaker'      # the name install.sh stores its host key under
+        rc, _ = run_installer()
+    show(f'{st["name"]} is done.' if not rc else f'{st["name"]} is installed, but the last check found a problem.',
+         'Next, in Home Assistant: Settings > Devices & services. The speaker is found over Bluetooth: click Add,',
+         'choose your Wi-Fi, enter the Wi-Fi password there, and press a button on the speaker when asked.',
+         'Home Assistant needs Bluetooth near the speaker for this.',
+         *(['', f'What it found: {state_dir}/install.log'] if rc else []))
+
+def addresses():
+    """Every (ip, mac) on the network whose MAC address ends like this speaker's."""
+    net = re.search(r'inet (\S+) .*scope global', run(['ip', '-4', 'addr', 'show', 'up'])[1])
+    if net: run(['nmap', '-sn', '-n', net[1]])
+    return [(ip, mac) for ip, mac in re.findall(r'^(\S+) .*lladdr (\S+)', run(['ip', '-4', 'neigh'])[1], re.M)
+            if mac.replace(':', '').lower().endswith(st['mac_end'])]
+
+
+def follow(text):
+    """The address install.sh names at its end: it has just checked the speaker there. Asking over SSH is no use, a first
+    install switches it off as its last step."""
+    if not (found := re.findall(r'Speaker address: (\d+(?:\.\d+){3})\b', text)): return False
+    if found[-1] != st['ip']: note(f'address changed: {st["ip"]} -> {found[-1]}'); st['ip'] = found[-1]; save()
+    return True
+
+
+def find(once=False):
+    """Find the speaker on the network by the end of its MAC address and check for root over adb. once: only look, True if there."""
+    show('Looking for the speaker on your network ...', 'Nothing to do.')
+    t = now()
+    while now() - t < 300:
+        for ip, mac in addresses():
+            refuse('mac', mac)
+            if not adb_root(ip) and not ssh_root(ip): continue
+            st.pop('mac_new', None); st['ip'] = ip; save(); note(f'found at {ip} ({mac})'); return True
+        if once: return False
+        nap(5)
+    raise Stop('the speaker did not show up on the network within 5 minutes (wrong Wi-Fi password?)', AGAIN)
+
+
+def install():
+    find()
+    show('ON YOUR WI-FI. Next: install Afterparty.', f'Address {st["ip"]}, name "{st["name"]}".',
+         'It takes about 10-15 minutes and restarts the speaker twice. Nothing for you to do.')
+    if not yes('Install now?'): raise KeyboardInterrupt
+    note('user typed YES to install')
+    rc, text = run_installer()
+    pw = list(dict.fromkeys(l.strip() for l in text.splitlines() if 'password' in l.lower()))
+    where = f'Web page: http://{st["ip"]}/' if follow(text) else 'Look up its address in your router.'
+    show(f'{st["name"]} is done.' if not rc else f'{st["name"]} is installed, but the last check found a problem.', where,
+         *pw, '', 'Write the password down. You can change it on the web page.',
+         *(['', f'What it found: {state_dir}/install.log'] if rc else []))
+
+def run_installer():
+    """install.sh with this speaker's name and use. Returns its exit code (0, or 4: installed, but its last check found
+    something) and its output."""
+    conf = open(f'{AP}/device/afterparty/config.example').read()
+    tz = os.path.realpath('/etc/localtime').split('zoneinfo/')[-1]
+    # what install.sh switches off on a first install. A second try counts as an update there, and it would leave them on.
+    off = dict(SERVICE_SPOTIFY='off', SERVICE_AIRPLAY='off') if st['use'] == 'ha' else dict(SERVICE_SENDSPIN='off')
+    for k, v in dict(DEVICE_NAME=st['name'], DHCP_HOSTNAME=slug(st['name']), TIMEZONE=tz, **off).items():
+        conf, n = re.subn(rf'^{k}=.*$', f'{k}="{v}"', conf, flags=re.M)
+        if n != 1: raise Stop(f'{AP}/device/afterparty/config.example has no single {k} line', 'Put the original file back, then run the same command again')
+    cfg = f'{state_dir}/config'
+    with open(cfg, 'w') as f: f.write(conf)
+    give(cfg)
+    log, again = f'{state_dir}/install.log', st.pop('install_failed', None) or st.get('install_started')
+    st['install_started'] = True; save()
+    os.close(os.open(log, os.O_CREAT | os.O_WRONLY | (0 if again else os.O_TRUNC), 0o600)); os.chmod(log, 0o600); give(log)
+    before = open(log, errors='replace').read() if again else ''      # the first try may have set the web password: shown again at the end
+    show('INSTALLING ...', 'Leave the speaker plugged in.')
+    p = subprocess.Popen([f'{AP}/install.sh', '--non-interactive', '--require-name', f'--{st["use"]}', '--ip', st['ip'], '--key',
+                          settings['key'], '--config', cfg, '--no-tidal', '--package', package()], cwd=AP, env=ENV,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         errors='replace', start_new_session=True, **AS_USER)
+    children.append(p); text = ''
+    with open(log, 'a') as f:
+        for line in p.stdout: text += line; f.write(line); f.flush(); print('  ' + line, end='', flush=True)
+    rc = p.wait(); note(f'install.sh: exit {rc}')
+    if rc not in (0, 4):      # 4: installed, but its final check found something
+        a = ['adb', '-s', f'{st["ip"]}:5555', 'shell']
+        try: root = 'uid=0' in run([*a, 'id'], timeout=20)[1]
+        except subprocess.TimeoutExpired: root = False
+        if not root: raise Stop(f'the installer stopped with an error (see {log})', AGAIN)
+        for what, cmd in dict(hook='cat /data/afterparty/hook.log /data/afterparty/log/hook.log', ps='ps',
+                              files='ls -lR /data/afterparty').items():
+            try: run([*a, cmd], f'failed-{what}.txt', timeout=60)
+            except subprocess.TimeoutExpired: note(f'could not save {what}')
+            if os.path.exists(f'{state_dir}/failed-{what}.txt'): os.chmod(f'{state_dir}/failed-{what}.txt', 0o600)
+        raise Stop(f'the installer stopped with an error (see {log})', AGAIN)
+    st.pop('install_started'); st['done'].append('install'); save()
+    return rc, before + text
+
+
+def slug(name): return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+
+
+def pick_key():
+    keys = sorted(glob.glob(f'{user.pw_dir}/.ssh/*.pub'))
+    keys = [k for k in keys if os.path.exists(k[:-4]) and open(k).read().startswith(('ssh-ed25519 ', 'ecdsa-'))]
+    if not keys: sys.exit('No SSH key found. Create one first:  ssh-keygen -t ed25519')
+    show('Which SSH key should open the speaker?', *[f'{i}  {os.path.basename(k)}' for i, k in enumerate(keys, 1)])
+    n = ''
+    while not (n.isdigit() and 1 <= int(n) <= len(keys)): n = input('  Number: ').strip()
+    settings['key'] = keys[int(n) - 1]
+    store(f'{DATA}/settings.json', settings)
+
+
+def pick_use():
+    show('How will you use this speaker?', '1  With Home Assistant: you add and manage it there',
+         '2  On its own: Spotify, AirPlay, Bluetooth and the speaker\'s own web page')
+    n = ''
+    while n not in ('1', '2'): n = input('  1 or 2: ').strip()
+    st['use'] = {'1': 'ha', '2': 'solo'}[n]; save()
+
+
+def main():
+    global st, state_dir, title, reflashed
+    if os.getuid() and not TEST: sys.exit('Run it with sudo:  sudo ' + os.path.realpath(__file__))
+    os.makedirs(DATA, exist_ok=True); give(DATA); only_one(); reflashed = False
+    if os.path.exists(f'{DATA}/settings.json'): settings.update(json.load(open(f'{DATA}/settings.json')))
+    for o in settings.get('protect', []):
+        if not o.get('chip'): raise Stop(f'"{o.get("name", "a speaker")}" cannot be protected: its entry in {DATA}/settings.json has no "chip" number, and only that is known before a flash',
+                                         'Add the number (the first lines of a backup log show it), or remove the entry. Then run the same command again', 'Safe. Nothing was done')
+    if not os.path.exists(settings.get('key', '')): pick_key()
+    known = {}
+    for f in sorted(glob.glob(f'{DATA}/*/state.json')):
+        s = load(f); known[slug(s['name'])] = s
+    half = [s for s in known.values() if s.get('flash_started')]
+    show('What is this speaker called?', *[f'THE FLASH OF "{s["name"]}" IS NOT FINISHED. Unplug nothing and type its name to go on.' for s in half],
+         'This name shows up in your apps. You can change it later.', '',
+         *(['To continue with one of these, type its name:'] if known else []),
+         *[f'  {s["name"]}   ({"finished" if "install" in s["done"] else "done so far: " + (", ".join(s["done"]) or "nothing")})'
+           for s in known.values()])
+    name = ''
+    while not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,30}', name):
+        name = ' '.join(input('  Name (letters, digits, spaces): ').split())
+    if slug(name) in known: name = known[slug(name)]['name']
+    if half and name not in [s['name'] for s in half]:
+        show(f'The flash of "{half[0]["name"]}" is not finished.', 'If that speaker is connected now, this is the wrong name: do not type YES, and unplug nothing.')
+        if not yes(f'Is a different speaker, "{name}", connected?'):
+            raise Stop(f'"{half[0]["name"]}" comes first', f'Unplug nothing. Run the same command again and type the name {half[0]["name"]}', safety(half[0]))
+    state_dir = f'{DATA}/{slug(name)}'; os.makedirs(state_dir, exist_ok=True); give(state_dir)
+    st = known.get(slug(name)) or dict(name=name, done=[])
+    save()
+    if 'install' not in st['done'] or st.get('flash_started') or {'--flash', '--system'} & set(sys.argv[1:]): ready()
+    if st.get('use') not in ('ha', 'solo') and not ('--system' in sys.argv[1:] or 'install' in st['done'] and '--flash' not in sys.argv[1:]): pick_use()
+    if st.get('flash_started'):      # first of all, whatever was asked for: finish the flash that stopped
+        title = f'{name}   ·   finish the flash'
+        if st['flash_started'] == 'system': return system_flash()
+        flash()
+    elif '--flash' in sys.argv[1:]: title = f'{name}   ·   flash again'; flash()      # its install is gone and it is open: the next steps follow
+    if '--system' in sys.argv[1:]: title = f'{name}   ·   new system image'; return system_flash()
+    if 'flash' not in st['done']: need_system()
+    steps = dict(backup=backup, flash=flash, **(dict(install=install_ha) if st.get('use') == 'ha' else dict(wifi=wifi, install=install)))
+    for i, (key, step) in enumerate(steps.items(), 1):
+        title = f'{name}   ·   step {i} of {len(steps)}: {key}'
+        if key not in st['done']: step()
+    if 'install' in st['done']: note('finished')
+
+
+st, settings, state_dir, title = {}, {}, None, 'Invoke speaker setup'
+def start():
+    """Run the guide. Returns the exit code; whatever ends it, the screen says what happened, whether the speaker is safe and
+    what to do now."""
+    for s in (signal.SIGHUP, signal.SIGTERM): signal.signal(s, hangup)
+    try: main(); return 0
+    except Stop as e:
+        note(f'STOP: {e}'); stopped(e.what, e.todo, e.safe, e.more); return 1
+    except (KeyboardInterrupt, EOFError):
+        note('stopped by the user')
+        if not st: print('\n\n  Stopped. Nothing was started.\n')
+        else: print(f'\n\n  Stopped by you.\n  The speaker:     {safety()}.\n  What to do now:  {command(AGAIN)}.\n')
+        return 0
+    except Exception as e:
+        import traceback
+        note('CRASH: ' + traceback.format_exc())
+        stopped(f'the guide itself hit an error: {e}', AGAIN); return 1
+
+
+if __name__ == '__main__':
+    try: code = start()
+    finally:
+        if st.get('flash_started'): children.clear()      # keep an unfinished flash session alive: the next run uses it
+        for c in children:
+            if c.poll() is None:
+                try: os.killpg(c.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError): pass
+    sys.exit(code)

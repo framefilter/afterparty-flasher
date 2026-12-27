@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Tests for the guide (speaker). Touches no speaker, no USB, no network.
+
+    ./test-guide
+"""
+import builtins, contextlib, glob, importlib.machinery, importlib.util, io, json, os, re, shutil, signal, struct, subprocess, sys, tempfile, time
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__)); AP = f'{HERE}/afterparty'
+GUIDE, CHECK = f'{HERE}/speaker', f'{HERE}/scripts/verify-after-flash.sh'
+count = dict(PASS=0, FAIL=0); count['NOT TESTED'] = 0
+def result(kind, name, why=''):
+    count[kind] += 1; print(f'{kind:<11} {name}' + (f'\n              {why}' if why else ''), flush=True)
+
+small = subprocess.Popen(['bash', f'{HERE}/tests/verify_after_flash_test.sh'], env=dict(os.environ, VERIFY_SCRIPT=CHECK),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)      # runs alongside, reported at the end
+wifi = subprocess.Popen([f'{HERE}/tests/test-guide-wifi', *sys.argv[1:]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+stops = subprocess.Popen([f'{HERE}/tests/test-guide-stops', *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+builder = subprocess.Popen(['bash', f'{HERE}/tests/build_image_test.sh'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+computer = subprocess.Popen([f'{HERE}/tests/test-ready'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+restart = subprocess.Popen([f'{HERE}/tests/test-guide-restart', *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def small_images():
+  for title, part in (('the guide after the flash, network and installer simulated', wifi), ('restarting without buttons, simulated', restart), ('every stop, and running it again, all simulated', stops), ('the check, small made-up images', small), ('is this computer ready, on made-up computers', computer), ('building the changed system', builder)):
+    print(f'\n--- {title}'); out, seen = part.communicate()[0], 0
+    for l in out.splitlines():
+        if l.startswith('ok    '): result('PASS', l[6:]); seen += 1
+        elif l.startswith('FEHLER '): result('FAIL', l[7:]); seen += 1
+        elif l.startswith('SKIP  '): result('NOT TESTED', l[6:], 'Harman\'s files, squashfs-tools or Afterparty are missing on this computer'); seen += 1
+    if not seen or 'Traceback' in out: result('FAIL', 'the test itself did not run to its end', out[-300:])
+
+print('--- the shell scripts')
+for f in sorted(glob.glob(f'{HERE}/tools/*.sh') + glob.glob(f'{HERE}/scripts/*.sh')):
+    r = subprocess.run(['bash', '-n', f], capture_output=True, text=True); result('FAIL' if r.returncode else 'PASS', 'can be run at all: ' + os.path.basename(f), r.stderr[:200])
+
+print('\n--- the guide, step "check after the system flash", real images and backup')
+stock, system = f'{HERE}/firmware/83_IMAGE', f'{HERE}/build/image/83_IMAGE'
+logs = [l for l in glob.glob(f'{HERE}/speakers/*/verify-system-flash.log') if 'mtd0' in open(l).read()]
+state = json.load(open(os.path.dirname(logs[0]) + '/state.json')) if logs else {}
+backup = os.path.join(HERE, state.get('backup', '-'))
+NAMES = ('the real flash of 2026-12-26 is accepted', 'a damaged bootloader is refused', 'a damaged system is refused',
+         'a partition no flash writes, changed: refused', 'the speaker ran since its backup: accepted', 'the speaker\'s own key damaged: refused')
+FLASH = ('Home Assistant: one flash, and it is the system that starts Afterparty early', 'Home Assistant: everything else comes from Harman\'s image',
+         'on its own: byte for byte the same image as with Home Assistant', 'new system not built: stops before the backup, for either use',
+         'Home Assistant, new system damaged: stops, nothing sent', 'usb-flash.sh --full refuses an image with a changed bootloader',
+         'usb-ramboot.sh gets as far as the USB tool, and leaves nothing behind')
+missing = [p for p in (stock, system, backup) if not os.path.exists(p)]
+if missing or not logs:
+    for n in NAMES + FLASH: result('NOT TESTED', n, 'missing on this computer: ' + ', '.join(missing or ['log of a real flash']))
+else:
+    T = tempfile.mkdtemp(prefix='test-guide.', dir=os.environ.get('TMPDIR', '/var/tmp')); os.chmod(T, 0o700)
+    try:
+        for d in ('nand', 'bin', 'data', 'ap/scripts', 'ap/firmware'): os.makedirs(f'{T}/{d}')
+        shutil.copy(f'{HERE}/tests/fake_ramdisk_adb.py', f'{T}/bin/adb'); os.chmod(f'{T}/bin/adb', 0o755)
+        shutil.copy(CHECK, f'{T}/ap/scripts/verify-after-flash.sh'); os.chmod(f'{T}/ap/scripts/verify-after-flash.sh', 0o755)
+        os.symlink(stock, f'{T}/ap/firmware/83_IMAGE')
+        shutil.copy(f'{backup}/proc_mtd.txt', f'{T}/nand/proc_mtd.txt')
+        def parts(path):
+            d = open(path, 'rb').read(); n = struct.unpack('<I', d[28:32])[0]; o = 64 + 64 * n; out = {}
+            for i in range(n):
+                e = d[64 + 64 * i:128 + 64 * i]; s = struct.unpack('<Q', e[16:24])[0]
+                out[e[:16].rstrip(b'\0').decode()] = d[o:o + s]; o += s
+            return out
+        have = {**parts(stock), 'rootfs': parts(system)['rootfs']}
+        for f in glob.glob(f'{backup}/[01][0-9]_*.bin'):
+            n, name = int(os.path.basename(f)[:2]), os.path.basename(f)[3:-4]
+            if n in (11, 13): continue
+            b = open(f, 'rb').read(); x = have.get(name)
+            if x is not None: b = x * (len(b) // len(x)) if n == 1 else x.ljust(len(b), b'\xff')
+            open(f'{T}/nand/mtd{n}.0', 'wb').write(b)
+        with open(f'{backup}/nand_raw_oob.bin', 'rb') as f:
+            for name, start, size in (('mtd4.64', 0x520000, 0x500000), ('mtd14.64', 0xff20000, 0xe0000)):
+                f.seek(start // 2048 * 2112); open(f'{T}/nand/{name}', 'wb').write(f.read(size // 2048 * 2112))
+        # is the made-up speaker the real one? its hashes must be those the real check logged
+        import hashlib
+        logged = {int(m[1]): m[2] for m in re.finditer(r'mtd(\d+) \S+ \(data\) sha256 (\w+)', open(logs[0]).read())}
+        off = [n for n, h in logged.items() if n not in (4, 12) and hashlib.sha256(open(f'{T}/nand/mtd{n}.0', 'rb').read()).hexdigest()[:16] != h]
+        same = len(set(logged) - {4, 12}) == 9 and not off
+        result('PASS' if same else 'FAIL', 'the simulated speaker holds what the real one held (9 logged checksums)', f'different: {off}' if off else '')
+
+        os.environ.update(GUIDE_TEST='1', GUIDE_AP=f'{T}/ap', GUIDE_ROOT=f'{T}/ap', GUIDE_DATA=f'{T}/data', GUIDE_SPEED='100', FAKE_NAND=f'{T}/nand', TMPDIR=T,
+                          PATH=f'{T}/bin:' + os.environ['PATH'])
+        loader = importlib.machinery.SourceFileLoader('guide', GUIDE)
+        g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
+        g.send = lambda tool, command: None; g.wait_ramdisk = lambda: None
+        class Tool:
+            def size(self): return 0
+            def text(self, start): return 'l2nand -m 83\nblocks erased\nu2nand succeed'
+            def stop(self): pass
+        def flash():
+            g.state_dir = f'{T}/data'; g.st.clear(); g.st.update(name='test', backup=backup, done=['flash'])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                try: g.write_system(Tool(), system)
+                except g.Stop as e: return 'STOP: ' + str(e)
+            return 'FLASH OK' if 'FLASH OK' in out.getvalue() else 'no result'
+        def case(name, want, damage=None):
+            keep = None
+            if damage:
+                p, at = f'{T}/nand/mtd{damage[0]}.0', damage[1]
+                with open(p, 'r+b') as f: f.seek(at); keep = f.read(1); f.seek(at); f.write(bytes([keep[0] ^ 1]))
+            got = flash(); log = open(f'{T}/data/verify-system-flash.log').read()
+            errors = re.findall(r'ERROR +(\S+)', log)
+            good = got.startswith(want) and errors == ([f'mtd{damage[0]}'] if damage and want == 'STOP' else [])
+            result('PASS' if good else 'FAIL', name, '' if good else f'guide: {got[:60]}; reported: {" ".join(errors) or "nothing"}')
+            if damage:
+                with open(p, 'r+b') as f: f.seek(at); f.write(keep)
+        case(NAMES[0], 'FLASH OK')
+        case(NAMES[1], 'STOP', (2, 1000))
+        case(NAMES[2], 'STOP', (10, 5000000))
+        case(NAMES[3], 'STOP', (6, 1000))
+        case(NAMES[4], 'FLASH OK', (12, 1000))
+        case(NAMES[5], 'STOP', (4, 0x200100))
+
+        print('\n--- the guide, step "flash", from a speaker as it was in the backup')
+        ap, tool_dir = f'{T}/ap', f'{T}/ap/firmware/extracted/flashing/marvell_flash_tool'
+        for d in (f'{ap}/tools', f'{ap}/build/image', tool_dir): os.makedirs(d)
+        for f in glob.glob(f'{HERE}/firmware/extracted/flashing/marvell_flash_tool/*'):
+            if os.path.basename(f) != 'usb_boot': os.symlink(f, f'{tool_dir}/{os.path.basename(f)}')
+        open(f'{tool_dir}/usb_boot', 'w').write('#!/bin/sh\ncp 83_IMAGE "$FAKE_NAND/sent.tmp" && mv "$FAKE_NAND/sent.tmp" "$FAKE_NAND/sent"\nexec sleep 600\n')
+        for name, src in (('usb-flash.sh', f'{HERE}/tools/usb-flash.sh'), ('build-image.py', f'{HERE}/tools/build-image.py'),
+                          ('check83.py', f'{HERE}/tools/check83.py'), ('mkramdisk.py', f'{HERE}/tools/mkramdisk.py')):
+            shutil.copy(src, f'{ap}/tools/{name}')
+        shutil.copy(f'{HERE}/scripts/verify-backup.py', f'{ap}/scripts/')
+        built = f'{ap}/build/image/83_IMAGE'
+        def fresh():
+            """the speaker as in the backup, the new system built"""
+            for f in glob.glob(f'{backup}/[01][0-9]_*.bin'):
+                n = int(os.path.basename(f)[:2])
+                if n not in (11, 13): shutil.copy(f, f'{T}/nand/mtd{n}.0')
+            for f in glob.glob(f'{ap}/build/image/*') + [f'{T}/nand/sent']:
+                with contextlib.suppress(FileNotFoundError): os.unlink(f)
+            shutil.copy(system, built); sent.clear()
+        sent = []
+        def usb_flash(*args):
+            """the real tools/usb-flash.sh up to the moment the image goes to the speaker"""
+            with contextlib.suppress(FileNotFoundError): os.unlink(f'{T}/nand/sent')
+            p = subprocess.Popen([f'{ap}/tools/usb-flash.sh', *args], start_new_session=True, stdin=subprocess.DEVNULL,
+                                 stdout=open(f'{T}/usb-flash.log', 'w'), stderr=subprocess.STDOUT)
+            try:
+                for _ in range(1200):
+                    if os.path.exists(f'{T}/nand/sent') or p.poll() is not None: break
+                    time.sleep(.05)
+                return os.path.exists(f'{T}/nand/sent')
+            finally:
+                with contextlib.suppress(ProcessLookupError): os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+                for w in glob.glob(f'{T}/invoke-flash.*'): os.unlink(w) if os.path.islink(w) else shutil.rmtree(w)
+        class FlashTool(Tool):
+            def __init__(self, script, *args, **kw): self.args, self.out = args, ''
+            def start(self):
+                if not usb_flash(*self.args): raise g.Stop('usb-flash.sh refused: ' + open(f'{T}/usb-flash.log').read()[-200:])
+            def text(self, start): return self.out
+        def send(tool, command):
+            if not command.startswith('l2nand'): return
+            image = parts(f'{T}/nand/sent'); sent.append(sorted(image))
+            for f in glob.glob(f'{backup}/[01][0-9]_*.bin'):
+                n, name = int(os.path.basename(f)[:2]), os.path.basename(f)[3:-4]; size = os.path.getsize(f)
+                if name in image and n != 11:
+                    x = image[name]; open(f'{T}/nand/mtd{n}.0', 'wb').write(x * (size // len(x)) if n == 1 else x.ljust(size, b'\xff'))
+            tool.out = 'blocks erased\nu2nand succeed'
+        g.Tool, g.send, g.chip = FlashTool, send, lambda text: 'TEST'
+        def software_boot(tool): tool.start(); return 0
+        g.software_boot = software_boot
+        def guide(call, answers, **state):
+            g.state_dir = f'{T}/data'; g.st.clear(); g.st.update(name='test', chip='TEST', backup=backup, done=['backup'], **state)
+            real, out = builtins.input, io.StringIO(); builtins.input = lambda text='': answers.pop(0) if answers else ''
+            try:
+                with contextlib.redirect_stdout(out): call()
+            except g.Stop as e: return 'STOP: ' + str(e)
+            except KeyboardInterrupt: return 'stopped by the user'
+            finally: builtins.input = real
+            return 'FLASH OK' if 'FLASH OK' in out.getvalue() else 'finished'
+        memory = lambda n: open(f'{T}/nand/mtd{n}.0', 'rb').read()
+        starts = lambda n, x: memory(n)[:len(x)] == x
+        harman, new = parts(stock), parts(system)['rootfs']
+        def check(name, good, got): result('PASS' if good else 'FAIL', name, '' if good else f'guide: {got[:200]}; flashes: {len(sent)}')
+        fresh(); got = guide(g.flash, ['YES'], use='ha'); first = open(f'{T}/nand/sent', 'rb').read() if sent else b''
+        check(FLASH[0], got == 'FLASH OK' and len(sent) == 1 and starts(10, new) and g.st.get('system') == 'early start' and 'flash' in g.st['done'], got)
+        check(FLASH[1], len(sent) == 1 and sent[0] == sorted(harman) and all(starts(n, harman[k]) for n, k in
+              ((0, 'block0'), (1, 'pre-bootloader'), (2, 'post-bootloader'), (5, 'tz_en'), (7, 'bootimgs_B'), (8, 'bsl'), (9, 'bootimgs')))
+              and parts(f'{T}/nand/sent')['app'] == harman['app'], got)
+        fresh(); got = guide(g.flash, ['YES'], use='solo')
+        check(FLASH[2], got == 'FLASH OK' and len(sent) == 1 and starts(10, new) and g.st.get('system') == 'early start' and open(f'{T}/nand/sent', 'rb').read() == first, got)
+        fresh(); os.unlink(built); began = []
+        g.ready = lambda: None      # has its own tests: tests/test-ready
+        open(f'{T}/key.pub', 'w').close(); json.dump(dict(key=f'{T}/key.pub'), open(f'{T}/data/settings.json', 'w'))
+        def backup_step(): began.append(1); raise KeyboardInterrupt
+        g.backup = backup_step; argv, sys.argv = sys.argv, ['speaker']
+        both = [guide(g.main, [f'Testbox {n}', n]) for n in '12']; sys.argv = argv
+        check(FLASH[3], all(x.startswith('STOP') and 'missing' in x for x in both) and not began, ' / '.join(both) + (' (backup had begun)' if began else ''))
+        fresh()
+        with open(built, 'r+b') as f: f.seek(5000000); b = f.read(1); f.seek(5000000); f.write(bytes([b[0] ^ 1]))
+        got = guide(g.flash, ['YES'], use='ha'); check(FLASH[4], got.startswith('STOP') and not sent, got)
+        # a full image with its own valid checksums, but one bootloader byte differs from Harman's
+        import zlib
+        d = bytearray(open(stock, 'rb').read()); n = struct.unpack('<I', d[28:32])[0]; o = 64 + 64 * n
+        for i in range(n):
+            e = 64 + 64 * i; size = struct.unpack('<Q', d[e + 16:e + 24])[0]
+            if d[e:e + 16].rstrip(b'\0') == b'post-bootloader':
+                d[o + 100] ^= 1; d[e + 24:e + 28] = struct.pack('<I', zlib.crc32(d[o:o + size]))
+            o += size
+        fresh(); open(f'{built}.full', 'wb').write(d)
+        got = usb_flash('--full'); why = open(f'{T}/usb-flash.log').read()
+        check(FLASH[5], not got and 'aborting' in why, why[-150:])
+        shutil.copy(f'{HERE}/tools/usb-ramboot.sh', f'{ap}/tools/'); open(f'{tool_dir}/usb_boot', 'w').write('#!/bin/sh\necho "USB TOOL $*"; ls\n')
+        with open(f'{T}/ramboot.log', 'w') as out: r = subprocess.run([f'{ap}/tools/usb-ramboot.sh', 'backup'], stdout=out, stderr=out, timeout=60, stdin=subprocess.DEVNULL)
+        said, left = open(f'{T}/ramboot.log').read(), glob.glob(f'{T}/invoke-usbboot.*') + subprocess.run(['pgrep', '-f', f'{ap}/tools/usb-ramboot.sh'], capture_output=True, text=True).stdout.split()
+        check(FLASH[6], r.returncode == 0 and 'USB TOOL 1286 8174' in said and '82_IMAGE' in said and '83_IMAGE' not in said and not left, f'{r.returncode} {said[-100:]} left: {left}')
+        subprocess.run(['pkill', '-f', f'{ap}/tools/usb-ramboot.sh'])
+    finally: shutil.rmtree(T)
+
+small_images()
+print('\n--- what the guide relies on in Afterparty')
+def contract(name, path, *wanted):
+    try: text = open(f'{AP}/{path}').read()
+    except OSError: return result('NOT TESTED', name, f'missing on this computer: {AP}/{path}')
+    gone = [w for w in wanted if w not in text]; result('FAIL' if gone else 'PASS', name, f'{path} no longer has: {gone}' if gone else '')
+contract('the installer still has every option the guide gives it', 'install.sh', *('--non-interactive', '--require-name', '--ha|--solo)', '--ip', '--key', '--config', '--no-tidal', '--package'))
+contract('the installer still says "installed, but a check found something" with 4', 'install.sh', 'exit 4')
+contract('the installer still stores the speaker\'s host key under the same name', 'scripts/wait-speaker.sh', 'afterparty-speaker')
+contract('the sample settings still have the lines the guide fills in', 'device/afterparty/config.example', *(k + '=' for k in ('SERVICE_SPOTIFY', 'SERVICE_AIRPLAY', 'SERVICE_SENDSPIN')))
+contract('Afterparty still takes the early start the changed system gives it', 'targets/invoke/boot.sh', '"$1" = init', '"${2:-}" = early', 'afterparty-hook.pid')
+
+print('\n--- everything else')
+for n in ('a real speaker: reading its memory over USB', '"app" partition: the check cannot compare it (own format)',
+          'the combined image on a real speaker (only its two halves have run on one)', 'flashing again with --flash',
+          'on its own with the changed system, on a real speaker (it has only run with Home Assistant)',
+          'buttons and USB: getting into flashing mode', 'joining a real speaker\'s network from this laptop, with real restarts',
+          'a first install over the speaker\'s own network, start to finish, on a real speaker', 'running it again after a real failed flash or install', 'a restart without buttons that fails on a real speaker'): result('NOT TESTED', n)
+print('\n' + ', '.join(f'{v} {k}' for k, v in count.items()))
+sys.exit(1 if count['FAIL'] else 0)
