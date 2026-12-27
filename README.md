@@ -44,6 +44,35 @@ log shows no maker's key in the chip, so secure boot does not seem to be on, and
 Between the flash and the end of the install, anyone on the speaker's network can get in as root. That is why the install
 follows straight after the flash, and why the guide warns you if you stop in between.
 
+## If something goes wrong
+
+When the guide stops, its screen says what happened, whether the speaker is safe, and what to do now. Usually that is: run the same
+command again. It goes on where it stopped.
+
+**If the screen says "Not safe to restart", leave power and USB connected.** The speaker's memory is only partly written then.
+Run the same command again to finish it.
+
+| What you see | What it means | What to do |
+|---|---|---|
+| "this computer does not have everything yet" | Programs or files are missing. Nothing was done to the speaker. | Get what the list names. |
+| The screen never says RIGHT MODE | The speaker started normally instead of in service mode. This often takes several tries. | Unplug the power and try again: hold reset, plug in, press mic-off 4 times. |
+| "the backup failed", "the backup's checksums do not match" | The backup cannot be used. Nothing was written to the speaker. | Run the command again. It makes a new backup. |
+| "the speaker refused the new system" | Nothing was erased. | Unplug power and USB, then plug the power back in. The speaker works as before. |
+| "the flash stopped before it finished" | The speaker's memory is only partly written. | Unplug nothing. Run the command again. |
+| "the check after flashing found a problem" | What is on the speaker is not what should be there. | Unplug nothing. Run the command again. If it stops there again, look at the lines with ERROR in `verify-after-flash.log`. |
+| "the speaker's setup network did not show up" | The speaker did not start fully, or this computer does not see its Wi-Fi. | Unplug the power, plug it back in, run the command again. If the speaker shows no sign of life, see below. |
+| "could not join", "gives no access over its own network" | The Wi-Fi connection to the speaker failed. | Move the computer closer to the speaker and run the command again. |
+| "the installer stopped with an error" | Afterparty is not fully installed. The speaker can still be open to anyone on its network. | Run the command again. If you stop here, unplug the speaker. |
+| "the last check found a problem" | Afterparty is installed, but something in it does not work yet. | Look at the lines with MISSING in `install.log`. |
+| "this is ..., not ..." | Another speaker is connected than the name you typed. | Do what the screen says. |
+
+**The speaker does not start any more.** Service mode is in the chip and not in the memory that gets written, so it should still work.
+Run `sudo ./speaker --flash`, type the speaker's name and use the buttons as before. This writes everything again and removes what
+was installed. If the speaker does not get into service mode either, this guide cannot repair it.
+
+The logs are in `speakers/<name>/`; `guide.log` is the one to start with. `install.log` can contain the password of the speaker's web
+page, and other logs contain its chip number and addresses: take those out before you show a log to anyone.
+
 ## What the guide uses from Afterparty
 
 Afterparty comes ready-made, as one signed package with its installer, in `afterparty/` (or set `GUIDE_AP`). Nothing has to be built.
