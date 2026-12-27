@@ -40,7 +40,12 @@ elif me == "adb":
     elif "distro_version" in " ".join(a): print("Barracuda_rooted_libre-11.1842.0")
 elif me == "ping": sys.exit(0 if on_speaker else 1)
 elif me == "ip":
-    if "neigh" in a: print("10.9.9.9 dev wlan9 lladdr f8:f7:10:ab:cd:ef REACHABLE")
+    if "flush" in a: pass
+    elif "neigh" in a and s.get("joined", True): print("10.9.9.9 dev wlan9 lladdr f8:f7:10:ab:cd:ef REACHABLE")
+elif me == "wifi-setup.sh":
+    if s.get("wrong_password"): sys.exit(0)      # the setup page takes it all the same; the speaker just never turns up
+    change(joined=True)
+    if s.get("no_answer"): sys.exit(1)
 elif me == "install.sh":
     log("INSTALL on=" + ("speaker" if on_speaker else "home"))
     if s["fail"]: sys.exit(1)
@@ -61,21 +66,23 @@ os.environ.update(GUIDE_TEST='1', GUIDE_AP=f'{T}/ap', GUIDE_ROOT=f'{T}/ap', GUID
 loader = importlib.machinery.SourceFileLoader('guide', f'{HERE}/speaker')
 g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
 g.package, g.ready = lambda: 'PACKAGE', lambda: None
+g.pick_key = lambda: f'{T}/key.pub'      # has its own tests: tests/test-key
 fails = 0
 def check(name, good, why=''):
     global fails; fails += not good
     print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({why})'), flush=True)
-def run(use, more=None, net={}, air=('HK Invoke_ABCDEF',), root=True, fail=False, protect=(), active='Home', system='early start'):
+def run(use, more=None, net={}, air=('HK Invoke_ABCDEF',), root=True, fail=False, protect=(), active='Home', system='early start', address=''):
     shutil.rmtree(f'{T}/data', ignore_errors=True); os.makedirs(f'{T}/data/testbox'); open(f'{T}/log', 'w').close()
-    json.dump(dict(air=list(air), root=root, fail=fail, active=active, cons={}, **net), open(f'{T}/net.json', 'w'))
+    json.dump(dict(air=list(air), root=root, fail=fail, active=active, cons={}, **{**(dict(joined=False) if use == 'ha' else {}), **net}), open(f'{T}/net.json', 'w'))
     g.settings.clear()
     json.dump(dict(key=f'{T}/key.pub', protect=list(protect)), open(f'{T}/data/settings.json', 'w'))
-    json.dump(dict(name='Testbox', chip='TEST', backup='x', use=use, system=system, done=['backup', 'flash'], **(more or {})), open(f'{T}/data/testbox/state.json', 'w'))
+    json.dump({**dict(name='Testbox', chip='TEST', backup='x', use=use, system=system, done=['backup', 'flash']), **(more or {})}, open(f'{T}/data/testbox/state.json', 'w'))
     os.makedirs(f'{T}/data/second'); json.dump(dict(name='Second', chip='OTHER', mac_end='222222', done=['backup', 'flash']), open(f'{T}/data/second/state.json', 'w'))
     r = type('R', (), {})(); r.password, out = 0, io.StringIO()
     def secret(prompt=''): r.password += 1; return 'invented'
     def answer(prompt=''):
         if 'Name' in prompt: return 'Testbox'
+        if 'Address' in prompt: r.asked = True; return address
         return 'YES' if 'YES' in prompt else ''
     real = builtins.input, getpass.getpass, sys.argv; builtins.input, getpass.getpass, sys.argv = answer, secret, ['speaker']; r.end = 'finished'
     try:
@@ -89,13 +96,29 @@ def run(use, more=None, net={}, air=('HK Invoke_ABCDEF',), root=True, fail=False
     return r
 try:
     r = run('ha')
-    check('Home Assistant: installed without asking for a Wi-Fi password', r.end == 'finished' and not r.password and 'install' in r.state['done'], r.why)
-    check('Home Assistant: no Wi-Fi settings sent to the speaker', 'wifi-setup.sh' not in r.log and 'INSTALL' in r.log, r.why)
+    check('Home Assistant: installed first, then put on the Wi-Fi, password asked once', r.end == 'finished' and r.password == 1 and r.state['done'][-2:] == ['install', 'wifi'] and 0 < r.log.find('INSTALL') < r.log.find('wifi-setup.sh My: Wi-Fi 5'), r.why)
+    check('Home Assistant: says when a touch may be needed', 'touch its top once' in r.screen[r.screen.find('Setting up Wi-Fi'):], r.why)
     check('Home Assistant: installed over the speaker\'s own network', 'INSTALL on=speaker' in r.log and '--ha' in r.log and '--ip 192.168.43.1' in r.log, r.why)
     check('Home Assistant: laptop rejoins after both restarts', 'BACK 1' in r.log and 'BACK 2' in r.log and 'LOST' not in r.log, r.why)
     check('Home Assistant: laptop is back on its own Wi-Fi, nothing left behind', 'INSTALL on=speaker' in r.log and r.home, str(r.net))
     end = r.screen[r.screen.rfind('Testbox is done'):]
-    check('Home Assistant: the last screen says how to go on there', 'Bluetooth' in end and 'click Add' in end and 'Wi-Fi password' in end, end[:200])
+    check('Home Assistant: the last screen says how to go on there', 'listed there as ESPHome' in end and 'click Add' in end and '10.9.9.9' in end and 'Bluetooth' not in end, end[:200])
+    again = run('ha', more={**r.state})
+    check('Home Assistant, run again when finished: nothing asked, nothing sent', again.end == 'finished' and not again.password and 'INSTALL' not in again.log and 'wifi-setup' not in again.log, again.why)
+    r = run('ha', net=dict(wrong_password=True)); left = r.state
+    check('Home Assistant, wrong Wi-Fi password: stops and says so, laptop is back on its own Wi-Fi', r.end.startswith('STOP') and 'wrong Wi-Fi password' in r.end and r.home and 'install' in left['done'] and 'wifi' not in left['done'], r.why)
+    r = run('ha', more=left)
+    check('the same command again: only the Wi-Fi is done again, no second install', r.end == 'finished' and r.password == 1 and 'INSTALL' not in r.log and 'wifi' in r.state['done'], r.why)
+    r = run('ha', net=dict(wrong_password=True), address='10.9.9.77')
+    check('this computer cannot see the speaker, the user can: takes the address, ends as done', r.end == 'finished' and 'wifi' in r.state['done'] and '10.9.9.77' in r.screen[r.screen.rfind('Testbox is done'):], r.why)
+    r = run('ha', net=dict(no_answer=True))
+    check('no answer to the Wi-Fi settings, but it joined: goes on', r.end == 'finished' and 'wifi' in r.state['done'], r.why)
+    check('the list of known addresses is emptied before looking', 0 <= r.log.find('ip -4 neigh flush all\n') < r.log.find('ip -4 neigh\n'), r.log[-200:])
+    asked = []; keep, g.pick_key = g.pick_key, lambda: asked.append(1) or f'{T}/key.pub'
+    r = run('ha', more=dict(install_started=True)); g.pick_key = keep
+    check('an install that broke off, key not noted: no second key question', not asked and r.end == 'finished', (asked, r.why))
+    r = run('ha', more=dict(done=['backup', 'flash', 'install']))
+    check('installed before this step existed: not asked for the Wi-Fi', r.end == 'finished' and not r.password and 'wifi-setup' not in r.log, r.why)
     r = run('ha', fail=True)
     check('install fails: laptop is back on its own Wi-Fi', r.end.startswith('STOP') and 'INSTALL on=speaker' in r.log and r.home, r.why)
     r = run('ha', root=False)

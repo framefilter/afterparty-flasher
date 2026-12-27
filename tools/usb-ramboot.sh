@@ -52,12 +52,15 @@ mkdir -p "$here/recon"
 log=$here/recon/uboot-$(date +%Y%m%d-%H%M%S)-$mode.log
 # Konsole mitschreiben, sobald usb_boot den Telnet-Port öffnet. Im uboot-Modus stattdessen
 # interaktiv: script -c "telnet 127.0.0.1 8141" recon/uboot.log
-[ "$mode" = uboot ] || { ( for _ in $(seq 600); do
-    socat -u TCP:127.0.0.1:8141 "OPEN:$log,creat,append" 2>/dev/null && break
-    sleep 1
-  done ) & }
+. "$here/tools/usb-tool.sh"
+console(){ exec socat -u "TCP:127.0.0.1:${USB_PORT:-8141}" "OPEN:$log,creat,append" 2>/dev/null; }
 echo "Work directory:     $work"
 echo "Console log:        $log"
-echo "Now trigger flashing mode (hold reset, power on, 4x mic off) ..."
 cd "$work"
-./usb_boot 1286 8174 ./ 8141 "${TERMCMD:-true}"
+if [ "$mode" = uboot ]; then      # the console is yours
+  echo "Now trigger flashing mode (hold reset, power on, 4x mic off) ..."
+  ./usb_boot 1286 8174 ./ 8141 "${TERMCMD:-true}"; exit
+fi
+usb_tool - console
+echo "Now trigger flashing mode (hold reset, power on, 4x mic off) ..."
+wait "$usb_pid"

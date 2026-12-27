@@ -103,6 +103,7 @@ try:
             t = g.now() - at; return ([None] + [s for a, s in steps if a <= t])[-1]
         g.usb = lambda: None if seen() == 'done' else seen()
         class T2(Tool):
+            def stop(self): shown.append('tool stopped')
             def text(self, start=0): return self.ready if seen() == 'done' else ''
         try:
             with contextlib.redirect_stdout(io.StringIO()): g.boot(T2())
@@ -114,6 +115,8 @@ try:
     check('right mode straight away', got == ['READY', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
     got = press((2, 'rom'), (6, None), (50, 'rom'), (54, None), (60, 'flash'), (62, 'done'))
     check('a normal start: says so after the time for the presses, then the next try', got == ['READY', 'KEEP HOLDING DON\'T UNPLUG', 'DIDN\'T WORK UNPLUG', 'READY', 'KEEP HOLDING DON\'T UNPLUG', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
+    got = press((2, 'flash'), (40, None), (50, 'flash'), (51, 'rom'), (56, 'done'))
+    check('right mode, but the tool does not answer: says so, starts the tool again, then the next try', got == ['READY', 'RIGHT MODE KEEP HOLDING', 'NO ANSWER UNPLUG', 'tool stopped', 'READY', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
     g.st.clear(); g.st.update(name='Testbox', ip='10.9.9.9', done=['backup', 'flash']); g.why.clear()
     try: got = g.setup_boot(Tool())
     except KeyError as e: got = repr(e)

@@ -14,8 +14,9 @@ You need a PC with Linux (64-bit Intel or AMD), Wi-Fi and NetworkManager. The li
 **Flashing can brick the speaker.** The guide makes a full backup first. It is the only copy of the speaker's own keys and
 calibration, so keep it.
 
-**Status: not finished.** The guide in this form has not been run on a real speaker yet. `./test-guide` runs all tests
-without one and lists what is not tested.
+**Status: not finished.** Backup, flash and install have been done on a real speaker with it; the installer's last check still
+reported a problem with the setup over Bluetooth. The guide now puts the speaker on the Wi-Fi itself, also with Home Assistant;
+that step has not been run on a real speaker yet. `./test-guide` runs all tests without a speaker and lists what is not tested.
 
 ## Harman's files
 
@@ -56,6 +57,8 @@ Run the same command again to finish it.
 |---|---|---|
 | "this computer does not have everything yet" | Programs or files are missing. Nothing was done to the speaker. | Get what the list names. |
 | The screen never says RIGHT MODE | The chip behind the buttons did not get the sequence. Right after the power goes in, mic-off must be pressed exactly 4 times, quickly, while reset stays down. If reset slips even briefly, the count is lost. | When the screen says DIDN'T WORK, unplug the power and try again. |
+| NO ANSWER | The speaker is in the right mode, but the program on this computer does not reach it. Nothing was written. | Unplug the power, then let go of reset. The program is started again; try again when the screen says READY. |
+| "usb_boot could not be started so that it watches USB" (in `tool.log`) | Harman's USB program hung at every start, or one from an earlier run is still running. This run did nothing to the speaker. | Run the command again. If it stays that way, and no flash is unfinished, restart the computer. |
 | "the backup failed", "the backup's checksums do not match" | The backup cannot be used. Nothing was written to the speaker. | Run the command again. It makes a new backup. |
 | "the speaker refused the new system" | Nothing was erased. | Unplug power and USB, then plug the power back in. The speaker works as before. |
 | "the flash stopped before it finished" | The speaker's memory is only partly written. | Unplug nothing. Run the command again. |
@@ -64,6 +67,9 @@ Run the same command again to finish it.
 | "could not join", "gives no access over its own network" | The Wi-Fi connection to the speaker failed. | Move the computer closer to the speaker and run the command again. |
 | "the installer stopped with an error" | Afterparty is not fully installed. The speaker can still be open to anyone on its network. | Run the command again. If you stop here, unplug the speaker. |
 | "the last check found a problem" | Afterparty is installed, but something in it does not work yet. | Look at the lines with MISSING in `install.log`. |
+| "the speaker did not show up on the network" | It is not on your Wi-Fi: the password was wrong, or it was waiting for a touch on its top. What is installed stays. | Run the command again. It asks for the password again and installs nothing twice. |
+| The guide says it is finished, but Home Assistant does not list the speaker | It may not be on your Wi-Fi. | If your router does not list it either: unplug its power, plug it back in, wait 3 minutes, connect this computer to `HK Invoke_...` and run `afterparty/scripts/wifi-setup.sh`. If the speaker asks for a touch, touch its top. If the router does list it, add the integration ESPHome in Home Assistant with its address. |
+| Home Assistant offers the speaker over Bluetooth | That way did not work reliably on a real speaker. | Leave it. The guide puts the speaker on the Wi-Fi; then Home Assistant lists it as ESPHome. |
 | "this is ..., not ..." | Another speaker is connected than the name you typed. | Do what the screen says. |
 
 **The speaker does not start any more.** Service mode is in the chip and not in the memory that gets written, so it should still work.

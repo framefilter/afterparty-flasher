@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+"""Stand-in for Harman's usb_boot. Like the real one it opens its console, waits until somebody connects, and only then watches
+USB (more threads, waking up again and again). FAKE_HANGS=n: the first n starts never notice the console, as the real one
+does when it is connected too early. Then it runs FAKE_THEN in the shell."""
+import os, socket, subprocess, sys, threading, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(sys.argv[4]))); s.listen()
+c, _ = s.accept()
+count = 'fake-starts'; n = int(open(count).read()) if os.path.exists(count) else 0
+open(count, 'w').write(str(n + 1))
+if n < int(os.environ.get('FAKE_HANGS', 0)): threading.Event().wait()
+def watch():
+    while True: time.sleep(.2)
+for _ in range(2): threading.Thread(target=watch, daemon=True).start()
+end = time.time() + 3
+while time.time() < end: time.sleep(.2)
+sys.exit(subprocess.run(os.environ.get('FAKE_THEN', 'sleep 600'), shell=True).returncode)

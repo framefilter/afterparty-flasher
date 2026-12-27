@@ -57,12 +57,11 @@ sleep infinity > "$fifo" &
 keeper=$!
 # auch den Warter auf die Konsole beenden: sonst griffe er nach der Konsole des nächsten Versuchs
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
-( for _ in $(seq 900); do
-    socat "PIPE:$fifo!!OPEN:$log,creat,append" TCP:127.0.0.1:8141 2>/dev/null && break
-    sleep 1
-  done ) &
+. "$here/tools/usb-tool.sh"
+console(){ exec socat "PIPE:$fifo!!OPEN:$log,creat,append" "TCP:127.0.0.1:${USB_PORT:-8141}" 2>/dev/null; }
 echo "Work directory:     $work"
 echo "Console log:        $log"
-echo "Now trigger flashing mode (hold reset, power on, 4x mic off) ..."
 cd "$work"
-./usb_boot 1286 8174 ./ 8141 "${TERMCMD:-true}" > "$here/recon/usb_boot-flash.log" 2>&1
+usb_tool "$here/recon/usb_boot-flash.log" console
+echo "Now trigger flashing mode (hold reset, power on, 4x mic off) ..."
+wait "$usb_pid"

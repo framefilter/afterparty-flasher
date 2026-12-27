@@ -294,7 +294,7 @@ def boot(tool):
          'The speaker decides only after that. Don\'t unplug before the screen says so.', 'When it says RIGHT MODE, keep holding until it says LET GO.',
          'Never let go of reset while the power is in, until it says LET GO: that can delete what is installed on the speaker.')
     enter('Press Enter to begin.')
-    start, tries, right, last, gone, until, wait = tool.size(), 0, False, None, None, 0, False
+    start, tries, right, last, gone, until, wait, stuck = tool.size(), 0, False, None, None, 0, False, False
     huge('READY', 'Power out first. Then hold reset, plug in, and right away press mic-off 4 times, quickly.')
     while True:
         if tool.ready in tool.text(start):
@@ -321,6 +321,12 @@ def boot(tool):
             right, until = False, now() + 8
             note(f'try {tries}: right mode, but it did not get through')
             huge('IT DROPPED\nUNPLUG', 'The boot did not finish. Unplug first, then let go of reset.')
+        if right and state == 'flash' and now() - gone > 20:      # normally it answers within a second or two
+            right, stuck = False, True
+            note(f'try {tries}: right mode, but the flashing tool does not answer')
+            huge('NO ANSWER\nUNPLUG', 'Not your fault: this computer does not reach the speaker. Unplug the power, then let go of reset.')
+        if stuck and state != 'flash':      # unplugged; whatever happens while the tool starts again is looked at afresh
+            stuck = False; tool.stop(); tool.start(); start, last, until = 0, None, now()
         if until and now() > until and wait:
             wait, until = False, now() + 10
             note(f'try {tries}: it started normally')
@@ -554,7 +560,7 @@ def ssh_boot(tool):
     if not st.get('ip'): return no_restart('the speaker\'s address is not known')
     show('Restarting the speaker into USB mode ...', 'Nothing to do. Don\'t touch the speaker.')
     start = tool.size()
-    ssh = ['ssh', '-i', settings['key'][:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
+    ssh = ['ssh', '-i', key_file()[:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
            '-o', 'StrictHostKeyChecking=yes', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=2',
            '-o', f'HostKeyAlias={st.get("key_alias") or st["ip"]}', f'root@{st["ip"]}']
     for cmd, data in (('mkdir -p /tmp/v; cat > /tmp/v/busybox; chmod 700 /tmp/v/busybox', open(box, 'rb').read()),
@@ -741,8 +747,12 @@ def setup_net():
     note(f'MAC address: {mac}')
     return ap, mac
 
+TOUCH = 'If the speaker asks for a touch: touch its top once, briefly.'
+
+
 def wifi():
-    if st.get('mac_end') and find(once=True): st['done'].append('wifi'); save(); return      # an earlier try got it onto the Wi-Fi
+    ha = st.get('use') == 'ha'      # then Afterparty is on it already, and nothing but its place on the network counts
+    if st.get('mac_end') and (on_network() if ha else find(once=True)): st['done'].append('wifi'); save(); return      # an earlier try got it onto the Wi-Fi
     ap, mac = setup_net()
     show(f'The speaker\'s MAC address:  {mac}', 'If you want it to have a fixed address, reserve one in your router now.',
          'Take all the time you need. Nothing is waiting.', '',
@@ -750,12 +760,13 @@ def wifi():
     enter('Press Enter to continue.')
     back, _ = home_wifi()
     home = nm('-e', 'no', '-g', '802-11-wireless.ssid', 'con', 'show', 'uuid', back)[1].rstrip('\n') if back else None      # the network's name, not the connection's
+    if not home and ha: home = input('  Name of the Wi-Fi the speaker should use: ').strip()
     if not home: raise Stop('this computer is not on Wi-Fi', 'Connect it to the Wi-Fi the speaker should use, then run the same command again')
     import getpass
     show(f'Wi-Fi for the speaker: {home}', 'The laptop leaves its network for about a minute, then comes back by itself.',
          'The password is used once for the speaker. It is not saved or shown.')
     pw = getpass.getpass(f'  Password for {home}: ')
-    show(f'Setting up Wi-Fi on {ap} ...', 'Nothing to do.')
+    show(f'Setting up Wi-Fi on {ap} ...', TOUCH)
     fd, path = tempfile.mkstemp(dir=None if TEST else ENV['XDG_RUNTIME_DIR'])
     try:
         os.write(fd, pw.encode() + b'\n'); os.close(fd); give(path)
@@ -776,16 +787,43 @@ def wifi():
             rc, out = run([f'{AP}/scripts/wifi-setup.sh', home, '--pass-file', path], f'wifi-setup-{turn}.log')
             note(f'Wi-Fi settings sent, round {turn}: exit {rc}')
             if rc != 3: break
-            show(f'Setting up Wi-Fi on {ap} ...', 'It switched channel. Joining it again. Nothing to do.')
+            show(f'Setting up Wi-Fi on {ap} ...', 'It switched channel. Joining it again.', TOUCH)
             nap(8)
     finally:
         os.unlink(path); nm('con', 'delete', 'id', ap)
         for _ in range(6):
-            if nm('con', 'up', 'uuid', back)[0] == 0: break
+            if not back or nm('con', 'up', 'uuid', back)[0] == 0: break
             nap(5)
-    if rc: raise Stop(f'the speaker did not take the Wi-Fi settings (see {state_dir}/wifi-setup-{turn}.log)', AGAIN)
-    find()
+    if rc and not ha: raise Stop(f'the speaker did not take the Wi-Fi settings (see {state_dir}/wifi-setup-{turn}.log)', AGAIN)
+    if not ha: find()
+    elif not on_network(300):      # also when its answer got lost: it may be waiting for the touch, or have joined all the same
+        show('This computer does not see the speaker on the network.', 'That is normal if this computer is on another network than the speaker (cable, guest Wi-Fi).',
+             'Does your router or Home Assistant list the speaker? Then type its address, like 192.168.1.20.', 'If not, just press Enter.')
+        ip = input('  Address: ').strip()
+        if not re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', ip) or ip == SETUP_IP:
+            raise Stop('the speaker did not show up on the network (wrong Wi-Fi password, or no touch?)', AGAIN)
+        note('the user sees the speaker on the network'); st['ip'] = ip
     st['done'].append('wifi'); save()
+
+
+def on_network(wait=0):
+    """Is the speaker on this network? Only looks for its MAC address: after the install nobody gets in any more. wait: seconds."""
+    show('Looking for the speaker on your network ...', TOUCH if wait else 'Nothing to do.')
+    t = now()
+    while True:
+        found = [a for a in addresses() if a[0] != SETUP_IP]
+        if found: st['ip'] = found[0][0]; save(); note(f'found at {found[0][0]} ({found[0][1]})'); return True
+        if now() - t >= wait: return False
+        nap(5)
+
+
+def finish_ha():
+    """The last screen with Home Assistant."""
+    rc = st.get('check')
+    show(f'{st["name"]} is done.' if not rc else f'{st["name"]} is installed, but the last check found a problem.',
+         'Next, in Home Assistant: Settings > Devices & services. Within a few minutes the speaker is listed there as ESPHome:',
+         'click Add. If it is not listed, click Add integration, choose ESPHome', f'and enter its address: {st["ip"]}', *key_line(rc),
+         *(['', f'What it found: {state_dir}/install.log'] if rc else []))
 
 
 def active_wifi():
@@ -842,20 +880,19 @@ def ssh_root(ip):
     """True if the speaker lets us in over SSH with a host key we know: an earlier install got that far and has closed adb."""
     if not st.get('install_started'): return False
     for alias in dict.fromkeys(a for a in (st.get('key_alias'), st.get('ip')) if a):
-        rc, _ = run(['ssh', '-i', settings['key'][:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
+        rc, _ = run(['ssh', '-i', key_file()[:-4], '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'ConnectTimeout=6',
                      '-o', 'StrictHostKeyChecking=yes', '-o', f'HostKeyAlias={alias}', f'root@{ip}', 'true'])
         if rc == 0: note(f'root over SSH at {ip}: an earlier install got that far'); return True
     return False
 
 
 def install_ha():
-    """With Home Assistant: install over the speaker's own network. Home Assistant puts it on the Wi-Fi afterwards."""
+    """With Home Assistant: install over the speaker's own network. The next step puts it on the Wi-Fi; Home Assistant's own
+    setup over Bluetooth did not get through on a real speaker."""
     if st.get('system') != 'early start':
         raise Stop('this speaker has Harman\'s original system, which cannot start Afterparty without Wi-Fi', 'Run the command again with --system')
     ap, mac = setup_net()
-    show('Next: install Afterparty.', f'The speaker\'s MAC address:  {mac}',
-         'If you want it to have a fixed address, reserve one in your router now. Take all the time you need.', '',
-         'The install takes about 10-15 minutes and restarts the speaker twice. Nothing for you to do.',
+    show('Next: install Afterparty.', 'The install takes about 10-15 minutes and restarts the speaker twice. Nothing for you to do.',
          'This computer uses the speaker\'s own network for that time: no internet. It comes back by itself.')
     if not yes('Install now?'): raise KeyboardInterrupt
     note('user typed YES to install')
@@ -867,16 +904,14 @@ def install_ha():
                                               'Unplug its power, plug it back in, then run the same command again')
             nap(5)
         st.pop('mac_new', None); st['ip'], st['key_alias'] = SETUP_IP, 'afterparty-speaker'      # the name install.sh stores its host key under
-        rc, _ = run_installer()
-    show(f'{st["name"]} is done.' if not rc else f'{st["name"]} is installed, but the last check found a problem.',
-         'Next, in Home Assistant: Settings > Devices & services. The speaker is found over Bluetooth: click Add,',
-         'choose your Wi-Fi, enter the Wi-Fi password there, and press a button on the speaker when asked.',
-         'Home Assistant needs Bluetooth near the speaker for this.',
-         *(['', f'What it found: {state_dir}/install.log'] if rc else []))
+        st['wifi_next'] = True      # speakers installed before that step existed are not asked for it
+        st['check'], _ = run_installer(); save()
+
 
 def addresses():
     """Every (ip, mac) on the network whose MAC address ends like this speaker's."""
     net = re.search(r'inet (\S+) .*scope global', run(['ip', '-4', 'addr', 'show', 'up'])[1])
+    run(['ip', '-4', 'neigh', 'flush', 'all'])      # else a speaker that is gone still counts as there
     if net: run(['nmap', '-sn', '-n', net[1]])
     return [(ip, mac) for ip, mac in re.findall(r'^(\S+) .*lladdr (\S+)', run(['ip', '-4', 'neigh'])[1], re.M)
             if mac.replace(':', '').lower().endswith(st['mac_end'])]
@@ -914,7 +949,7 @@ def install():
     pw = list(dict.fromkeys(l.strip() for l in text.splitlines() if 'password' in l.lower()))
     where = f'Web page: http://{st["ip"]}/' if follow(text) else 'Look up its address in your router.'
     show(f'{st["name"]} is done.' if not rc else f'{st["name"]} is installed, but the last check found a problem.', where,
-         *pw, '', 'Write the password down. You can change it on the web page.',
+         *pw, '', 'Write the password down. You can change it on the web page.', *key_line(rc),
          *(['', f'What it found: {state_dir}/install.log'] if rc else []))
 
 def run_installer():
@@ -936,7 +971,7 @@ def run_installer():
     before = open(log, errors='replace').read() if again else ''      # the first try may have set the web password: shown again at the end
     show('INSTALLING ...', 'Leave the speaker plugged in.')
     p = subprocess.Popen([f'{AP}/install.sh', '--non-interactive', '--require-name', f'--{st["use"]}', '--ip', st['ip'], '--key',
-                          settings['key'], '--config', cfg, '--no-tidal', '--package', package()], cwd=AP, env=ENV,
+                          key_file(), '--config', cfg, '--no-tidal', '--package', package()], cwd=AP, env=ENV,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors='replace', start_new_session=True, **AS_USER)
     children.append(p); text = ''
@@ -959,6 +994,22 @@ def run_installer():
 
 
 def slug(name): return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+
+
+def wifi_open(s):
+    """Installed for Home Assistant, but not on the Wi-Fi yet."""
+    return bool(s.get('wifi_next')) and 'wifi' not in s['done']
+
+
+def key_file():
+    """The public half of the key for this speaker. One set up before the guide asked every time has the saved one."""
+    return st.get('key') or settings.get('key', '')
+
+
+def key_line(rc):
+    """For the last screen: which key opens the speaker."""
+    return ('', f'The key that opens this speaker: {key_file()[:-4]}  (keep it, and give it to nobody)',
+            'Login with it (SSH) is still on, because of that problem.' if rc else 'Login with it (SSH) is off. You only need it for repairs.')
 
 
 def key_problem(pub):
@@ -984,10 +1035,12 @@ def new_key():
 
 
 def pick_key():
-    keys = [k for k in sorted(glob.glob(f'{user.pw_dir}/.ssh/*.pub')) if not key_problem(k)]
+    """Which key shall open this speaker? Always the user's choice, also when one is saved."""
+    saved = settings.get('key', '')
+    keys = [k for k in sorted({*glob.glob(f'{user.pw_dir}/.ssh/*.pub'), saved} - {''}, key=lambda k: (k != saved, k)) if not key_problem(k)]
     show('The installation needs an SSH key.', 'It is a small file that lets this computer log in to the speaker. If you don\'t know what that is, create a new one.',
          'It must be of the type ed25519 or ecdsa, and have no passphrase.', '',
-         *[f'{i}  Use {k}' for i, k in enumerate(keys, 1)], f'{len(keys) + 1}  Create a new one', '', 'Or type the path of another key.')
+         *[f'{i}  Use {k}' + ('  (used before)' if k == saved else '') for i, k in enumerate(keys, 1)], f'{len(keys) + 1}  Create a new one', '', 'Or type the path of another key.')
     while True:
         a = input('  Number or path: ').strip()
         if not a: continue
@@ -998,8 +1051,8 @@ def pick_key():
             if not key.endswith('.pub'): key += '.pub'
         if not (why := key_problem(key)): break
         print(f'  This key cannot be used: {why}.')
-    settings['key'] = key
-    store(f'{DATA}/settings.json', settings)
+    if key_problem(saved): settings['key'] = key; store(f'{DATA}/settings.json', settings)      # else speakers set up earlier still need the saved one
+    return key
 
 
 def pick_use():
@@ -1025,7 +1078,7 @@ def main():
     show('What is this speaker called?', *[f'THE FLASH OF "{s["name"]}" IS NOT FINISHED. Unplug nothing and type its name to go on.' for s in half],
          'This name shows up in your apps. You can change it later.', '',
          *(['To continue with one of these, type its name:'] if known else []),
-         *[f'  {s["name"]}   ({"finished" if "install" in s["done"] else "done so far: " + (", ".join(s["done"]) or "nothing")})'
+         *[f'  {s["name"]}   ({"finished" if "install" in s["done"] and not wifi_open(s) else "done so far: " + (", ".join(s["done"]) or "nothing")})'
            for s in known.values()])
     name = ''
     while not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 _-]{0,30}', name):
@@ -1039,7 +1092,7 @@ def main():
     st = known.get(slug(name)) or dict(name=name, done=[])
     save()
     if 'install' not in st['done'] or st.get('flash_started') or {'--flash', '--system'} & set(sys.argv[1:]): ready()
-    if key_problem(settings.get('key', '')): pick_key()
+    if key_problem(key_file()) or not ('key' in st or 'install' in st['done'] or st.get('install_started') or st.get('flash_started')): st['key'] = pick_key(); save()
     if st.get('use') not in ('ha', 'solo') and not ('--system' in sys.argv[1:] or 'install' in st['done'] and '--flash' not in sys.argv[1:]): pick_use()
     if st.get('flash_started'):      # first of all, whatever was asked for: finish the flash that stopped
         title = f'{name}   ·   finish the flash'
@@ -1048,10 +1101,14 @@ def main():
     elif '--flash' in sys.argv[1:]: title = f'{name}   ·   flash again'; flash()      # its install is gone and it is open: the next steps follow
     if '--system' in sys.argv[1:]: title = f'{name}   ·   new system image'; return system_flash()
     if 'flash' not in st['done']: need_system()
-    steps = dict(backup=backup, flash=flash, **(dict(install=install_ha) if st.get('use') == 'ha' else dict(wifi=wifi, install=install)))
+    steps = dict(backup=backup, flash=flash, **(dict(install=install_ha, wifi=wifi) if st.get('use') == 'ha' else dict(wifi=wifi, install=install)))
+    if 'install' in st['done'] and not wifi_open(st): steps.pop('wifi', None)
+    ran = None
     for i, (key, step) in enumerate(steps.items(), 1):
         title = f'{name}   ·   step {i} of {len(steps)}: {key}'
-        if key not in st['done']: step()
+        if key not in st['done']: step(); ran = key
+    if ran == 'wifi': finish_ha()
+    elif not ran: show(f'{name} is finished. There is nothing left to do here.', *(['If Home Assistant does not list it, it may not be on your Wi-Fi: see "If something goes wrong" in README.md.'] if st.get('use') == 'ha' else []))
     if 'install' in st['done']: note('finished')
 
 

@@ -37,7 +37,28 @@ try:
     check('no key at all: creates one that can be used', key == p + '.pub' and g.key_problem(key) is None, out)
     check('the new key is private and names nobody', os.stat(p).st_mode & 0o777 == 0o600 and os.stat(f'{h}/.ssh').st_mode & 0o777 == 0o700 and open(p + '.pub').read().split()[2:] == ['invoke-speaker'])
     old = open(p).read(); key, out = ask('2'); check('creating again leaves the first one alone', key == p + '2.pub' and open(p).read() == old, out)
-    order = []; shutil.rmtree(f'{T}/data'); g.settings.clear(); g.ready = lambda: (order.append('computer'), sys.exit())[0]; g.pick_key = lambda: order.append('key')
+    h = home('two', ('.ssh/a', 'ed25519', ''), ('.ssh/z', 'ed25519', '')); before = f'{h}/.ssh/z.pub'
+    os.makedirs(f'{T}/data', exist_ok=True); start_dir = g.state_dir
+    def run(speaker, *answers):      # the whole start of the guide, up to the first step
+        shutil.rmtree(f'{T}/data'); os.makedirs(f'{T}/data/testbox'); g.state_dir = start_dir; g.settings.clear(); g.settings['key'] = before; g.store(f'{T}/data/settings.json', dict(g.settings))
+        if speaker: g.store(f'{T}/data/testbox/state.json', speaker)
+        asked, left = [], ['Testbox', *answers]; out = io.StringIO()
+        def answer(text=''): asked.append(text); return left.pop(0)
+        keep, g.ready, g.pick_use, g.need_system = (g.ready, g.pick_use, g.need_system), lambda: None, lambda: None, sys.exit
+        real, builtins.input, argv, sys.argv = builtins.input, answer, sys.argv, ['speaker']
+        try:
+            with contextlib.redirect_stdout(out): g.main()
+        except SystemExit: pass
+        finally: builtins.input, sys.argv = real, argv; g.ready, g.pick_use, g.need_system = keep
+        return sum('Number or path' in a for a in asked), g.key_file(), json.load(open(f'{T}/data/settings.json'))['key'], out.getvalue()
+    n, mine, saved, out = run(None, '2')
+    check('a new speaker, a key is saved: asks all the same, and offers the saved one first', n == 1 and out.index('z.pub  (used before)') < out.index('a.pub'), out)
+    check('another key for the new speaker: speakers set up earlier keep theirs', mine == f'{h}/.ssh/a.pub' and saved == before, (mine, saved))
+    n, mine, saved, out = run(dict(name='Testbox', done=['backup'], key=f'{h}/.ssh/a.pub'))
+    check('the same speaker again: its own key, not asked twice', n == 0 and mine == f'{h}/.ssh/a.pub', (n, mine))
+    g.st.clear(); g.st['key'] = f'{h}/.ssh/a.pub'
+    check('the last screen names the key that opens the speaker, and says whether login is on', f'{h}/.ssh/a ' in ' '.join(g.key_line(0)) and 'is off' in ' '.join(g.key_line(0)) and 'still on' in ' '.join(g.key_line(4)), g.key_line(0))
+    order = []; shutil.rmtree(f'{T}/data'); g.state_dir = start_dir; g.st = {}; g.settings.clear(); g.ready = lambda: (order.append('computer'), sys.exit())[0]; g.pick_key = lambda: order.append('key')
     real, builtins.input, argv, sys.argv = builtins.input, lambda text='': 'Testbox', sys.argv, ['speaker']
     try:
         with contextlib.redirect_stdout(io.StringIO()): g.main()

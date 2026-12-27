@@ -60,6 +60,7 @@ g.ssh_boot, g.setup_boot = by('network', lambda: box.usb is None and box.login),
 real_ready = g.ready
 g.ready, g.package, g.fits, g.chip, g.speakers_network, g.end_sessions = lambda: None, lambda: 'PACKAGE', lambda p: True, lambda t: 'TEST', network, lambda: None
 g.key_problem = lambda pub: None      # has its own tests: tests/test-key
+g.pick_key = lambda: g.settings.get('key', f'{T}/key.pub')
 g.open_session = by('open session', lambda: box.usb == 'rom')
 g.setup_net = lambda: ('HK Invoke_ABCDEF', '00:00:00:ab:cd:ef')
 g.addresses = lambda: [('10.9.9.9', '00:00:00:ab:cd:ef')]
