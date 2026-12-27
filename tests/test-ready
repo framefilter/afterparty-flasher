@@ -73,12 +73,12 @@ def no_wifi():
 def package():
     ok = Computer('good', files=()); rc, out = ok.run(); check('a good package: nothing said about Afterparty', 'Afterparty' not in out, out)
     c = Computer('nopackage', files=(), packages=()); rc, out = c.run()
+    check('package missing: says where to get it', rc == 1 and 'afterparty/releases' in out and 'dist' in out, out)
     check('no package: says so, and never mentions building', rc == 1 and 'package' in out and not re.search(r'build\.sh|docker|podman|\bgo\b', out, re.I), out)
     rc, out = c.run('--flash-only'); check('finishing a flash does not wait for Afterparty', 'Afterparty' not in out, out)
     p = glob.glob(f'{ok.d}/ap/dist/*.gz')[0]
     with open(p, 'ab') as f: f.write(b'x')
     rc, out = ok.run(); check('changed package: refused', rc == 1 and 'not genuine' in out, out)
-    rc, out = Computer('nopackage', files=(), packages=()).run(); check('package missing: says where to get it', rc == 1 and 'afterparty/releases' in out and 'dist' in out, out)
     rc, out = Computer('otherdevice', files=(), packages=(('afterparty-v1.0.0-invoke.tar.gz', 'other'),)).run(); check('package for another device: refused', rc == 1 and 'not genuine' in out, out)
     rc, out = Computer('two', files=(), packages=tuple((f'afterparty-v1.0.{i}-invoke.tar.gz', 'invoke') for i in (0, 1))).run(); check('two packages: asks to keep one', rc == 1 and 'Keep only' in out, out)
 def space():
