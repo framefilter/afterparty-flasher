@@ -1,7 +1,7 @@
 # Afterparty flasher
 
 Installs a changed system on a Harman Kardon Invoke, the discontinued Cortana speaker, through the speaker's own service
-mode and Harman's own flashing tool. After that it installs Afterparty, the
+mode and Harman's own flashing tool. After that it installs [Afterparty](https://github.com/framefilter/afterparty), the
 software that runs on the speaker.
 
 This is a hobby project for speakers you own. It is not connected to Harman, Harman Kardon or Microsoft.
@@ -47,6 +47,7 @@ follows straight after the flash, and why the guide warns you if you stop in bet
 ## What the guide uses from Afterparty
 
 Afterparty comes ready-made, as one signed package with its installer, in `afterparty/` (or set `GUIDE_AP`). Nothing has to be built.
+Get it with `git clone https://github.com/framefilter/afterparty` in this folder, and put the package and its `.sig` in `afterparty/dist/`.
 The guide uses this and nothing else:
 
 | In `afterparty/` | What must stay as it is |
