@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Shows what to paste into a problem report on GitHub: the version of the guide, your Linux, the end of the last run's
+guide.log and the error lines of the other logs. Takes out addresses, the Wi-Fi's name, your user name, the speaker's name
+and its numbers. Only shows text; changes nothing and sends nothing.
+
+    ./report
+"""
+import getpass, glob, json, os, re, subprocess, sys
+HERE = os.path.dirname(os.path.realpath(__file__))
+DATA = os.environ.get('GUIDE_DATA', f'{HERE}/speakers')
+LINES = 60
+
+
+def read(path):
+    try:
+        with open(path, errors='replace') as f: return f.read()
+    except OSError: return ''
+
+
+def clean(text, folder):
+    try: st = json.loads(read(f'{folder}/state.json'))
+    except ValueError: st = {}
+    hide = {}      # what this speaker's own records name, wherever it turns up
+    for ssid in re.findall(r'Wi-Fi for the speaker: (.+)', read(f'{folder}/guide.log')): hide[ssid.strip()] = '(Wi-Fi)'
+    try: hide[getpass.getuser()] = '(me)'
+    except (KeyError, OSError): pass
+    hide.update({str(st.get('name') or ''): '(speaker)', os.path.basename(folder): '(speaker)', str(st.get('chip') or ''): '(chip)'})
+    text = re.sub(r'(Wi-Fi for the speaker: ).+', r'\1(Wi-Fi)', text)
+    text = re.sub(r'/home/[^/\s\'"]+', '/home/(me)', text)
+    for word in sorted(filter(None, hide), key=len, reverse=True):
+        text = re.sub(rf'(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])', lambda m: hide[word], text, flags=re.I)
+    text = re.sub(r'\b[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}\b', '(MAC)', text)
+    text = re.sub(r'(HK Invoke_)[0-9A-Fa-f]{6}', r'\1(number)', text)
+    text = re.sub(r'\b(?!192\.168\.43\.1\b)\d{1,3}(\.\d{1,3}){3}\b', '(address)', text)      # 192.168.43.1: every speaker's own setup network
+    text = re.sub(r'(?<![\w:])(?=[0-9A-Fa-f:]*[0-9A-Fa-f]{3})(?:[0-9A-Fa-f]{0,4}:){3,7}[0-9A-Fa-f]{0,4}(?![\w:])', '(address)', text)
+    return '\n'.join(l for l in text.splitlines() if not re.search('passwor[dt]:|psk|_hash', l, re.I))
+
+
+def main():
+    version = subprocess.run(['git', '-C', HERE, 'log', '-1', '--format=%h'], capture_output=True, text=True).stdout.strip() if os.path.exists(f'{HERE}/.git') else ''
+    linux = re.search(r'^PRETTY_NAME="?([^"\n]*)', read('/etc/os-release'), re.M)
+    print(f'guide {version or "(version unknown)"}, {linux[1] if linux else "Linux (name unknown)"}')
+    logs = sorted(glob.glob(f'{DATA}/*/guide.log'), key=os.path.getmtime)
+    if not logs: print('no guide.log yet: the guide stopped before it asked for the name of the speaker'); return
+    folder = os.path.dirname(logs[-1])
+    print(clean('\n'.join(read(logs[-1]).splitlines()[-LINES:]), folder))
+    for name in ('install.log', 'verify-after-flash.log', 'verify-system-flash.log'):
+        bad = [l.strip() for l in read(f'{folder}/{name}').splitlines() if re.search('MISSING|ERROR', l)]
+        if bad: print(f'--- {name}'); print(clean('\n'.join(bad[-20:]), folder))
+
+
+if __name__ == '__main__': sys.exit(main())

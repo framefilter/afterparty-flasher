@@ -18,9 +18,10 @@ stops = subprocess.Popen([f'{HERE}/tests/test-guide-stops', *sys.argv[1:]], stdi
 builder = subprocess.Popen(['bash', f'{HERE}/tests/build_image_test.sh'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 computer = subprocess.Popen([f'{HERE}/tests/test-ready'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 restart = subprocess.Popen([f'{HERE}/tests/test-guide-restart', *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+report = subprocess.Popen([f'{HERE}/tests/test-report'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 key = subprocess.Popen([f'{HERE}/tests/test-key'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 def small_images():
-  for title, part in (('the guide after the flash, network and installer simulated', wifi), ('restarting without buttons, simulated', restart), ('every stop, and running it again, all simulated', stops), ('the check, small made-up images', small), ('asking for the SSH key', key), ('is this computer ready, on made-up computers', computer), ('building the changed system', builder)):
+  for title, part in (('the guide after the flash, network and installer simulated', wifi), ('restarting without buttons, simulated', restart), ('every stop, and running it again, all simulated', stops), ('the check, small made-up images', small), ('asking for the SSH key', key), ('what ./report shows', report), ('is this computer ready, on made-up computers', computer), ('building the changed system', builder)):
     print(f'\n--- {title}'); out, seen = part.communicate()[0], 0
     for l in out.splitlines():
         if l.startswith('ok    '): result('PASS', l[6:]); seen += 1

@@ -1,0 +1,18 @@
+name: Feature request
+description: Something the guide should do, or do better.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This is about the guide: backup, flash, Wi-Fi and install. Wishes for the software on the speaker go to [Afterparty](https://github.com/framefilter/afterparty/issues).
+  - type: textarea
+    id: wish
+    attributes:
+      label: What would you like?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What would it help you with?

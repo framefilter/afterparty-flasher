@@ -1,0 +1,28 @@
+name: It worked
+description: Your speaker is done. Tell which Linux you used and what needed help.
+labels: [worked]
+body:
+  - type: input
+    id: linux
+    attributes:
+      label: Which Linux?
+      description: Name and version.
+      placeholder: Ubuntu 24.04
+    validations:
+      required: true
+  - type: dropdown
+    id: use
+    attributes:
+      label: How do you use the speaker?
+      options:
+        - With Home Assistant
+        - On its own
+    validations:
+      required: true
+  - type: textarea
+    id: help
+    attributes:
+      label: Which steps needed help?
+      description: |
+        For example the buttons, the Wi-Fi step, or a step you had to run twice. Leave it empty if everything went through the first time.
+        Please leave out passwords, addresses and the name of your Wi-Fi.

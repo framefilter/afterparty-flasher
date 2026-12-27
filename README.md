@@ -76,8 +76,10 @@ Run the same command again to finish it.
 Run `sudo ./speaker --flash`, type the speaker's name and use the buttons as before. This writes everything again and removes what
 was installed. If the speaker does not get into service mode either, this guide cannot repair it.
 
-The logs are in `speakers/<name>/`; `guide.log` is the one to start with. `install.log` can contain the password of the speaker's web
-page, and other logs contain its chip number and addresses: take those out before you show a log to anyone.
+The logs are in `speakers/<name>/`; `guide.log` is the one to start with. To show someone what happened, or to
+[open an issue](https://github.com/framefilter/afterparty-flasher/issues/new/choose), run `./report` and paste what it prints: the
+useful lines, without addresses, names and passwords. Don't pass on the files themselves. `guide.log` contains the name of your
+Wi-Fi and addresses, `install.log` can contain the password of the speaker's web page, and other logs contain its chip number.
 
 ## What the guide uses from Afterparty
 

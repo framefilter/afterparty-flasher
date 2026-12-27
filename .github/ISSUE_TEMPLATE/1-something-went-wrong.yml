@@ -1,0 +1,52 @@
+name: Something went wrong
+description: The guide stopped, a step did not work, or the speaker does not start any more.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [This table](https://github.com/framefilter/afterparty-flasher#if-something-goes-wrong) says what the messages mean and what to do. Often it is enough to run the same command again.
+
+        If the screen says **Not safe to restart**, leave power and USB connected.
+  - type: dropdown
+    id: step
+    attributes:
+      label: Where did it stop?
+      description: The top line of the screen names the step.
+      options:
+        - Checking this computer
+        - The buttons (the screen never says LET GO, IT WORKED)
+        - backup
+        - flash
+        - wifi
+        - install
+        - After the last step (the screen says "is done" or "is finished")
+        - The speaker does not start any more
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: screen
+    attributes:
+      label: What does the screen say?
+      description: |
+        The exact text, from "What happened" to "What to do now". With the buttons: the big words, such as NO ANSWER.
+        If the speaker does not start any more: what you did last, and what it still does.
+        The last screen can show the password of the speaker's web page. Leave that out.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: What ./report prints
+      description: |
+        Run `./report` in the `afterparty-flasher` folder, without sudo, and paste everything it prints. It leaves out addresses, names and passwords.
+        Please don't attach whole log files, backups, keys or Harman's files.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: For example what you already tried, or whether you started the guide with --flash or --system.

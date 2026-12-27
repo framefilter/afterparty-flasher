@@ -97,6 +97,7 @@ def run(use, more=None, net={}, air=('HK Invoke_ABCDEF',), root=True, fail=False
 try:
     r = run('ha')
     check('Home Assistant: installed first, then put on the Wi-Fi, password asked once', r.end == 'finished' and r.password == 1 and r.state['done'][-2:] == ['install', 'wifi'] and 0 < r.log.find('INSTALL') < r.log.find('wifi-setup.sh My: Wi-Fi 5'), r.why)
+    check('the copy of the speaker\'s settings: readable only for its owner', os.stat(f'{T}/data/testbox/config').st_mode & 0o777 == 0o600)
     check('Home Assistant: says when a touch may be needed', 'touch its top once' in r.screen[r.screen.find('Setting up Wi-Fi'):], r.why)
     check('Home Assistant: installed over the speaker\'s own network', 'INSTALL on=speaker' in r.log and '--ha' in r.log and '--ip 192.168.43.1' in r.log, r.why)
     check('Home Assistant: laptop rejoins after both restarts', 'BACK 1' in r.log and 'BACK 2' in r.log and 'LOST' not in r.log, r.why)

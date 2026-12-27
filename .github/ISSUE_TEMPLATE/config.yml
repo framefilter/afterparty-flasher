@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Problem with a speaker that already runs Afterparty
+    url: https://github.com/framefilter/afterparty/issues
+    about: Music, Bluetooth, Home Assistant or the speaker's web page. Problems with flashing and installing belong here.

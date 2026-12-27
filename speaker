@@ -963,7 +963,7 @@ def run_installer():
         conf, n = re.subn(rf'^{k}=.*$', f'{k}="{v}"', conf, flags=re.M)
         if n != 1: raise Stop(f'{AP}/device/afterparty/config.example has no single {k} line', 'Put the original file back, then run the same command again')
     cfg = f'{state_dir}/config'
-    with open(cfg, 'w') as f: f.write(conf)
+    with open(os.open(cfg, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w') as f: os.chmod(cfg, 0o600); f.write(conf)      # install.sh may add the web password's hash
     give(cfg)
     log, again = f'{state_dir}/install.log', st.pop('install_failed', None) or st.get('install_started')
     st['install_started'] = True; save()

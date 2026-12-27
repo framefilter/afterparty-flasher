@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Part of test-guide: what ./report shows. Made-up logs only."""
+import getpass, json, os, shutil, subprocess, sys, tempfile
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__))); T = tempfile.mkdtemp(prefix='test-report.')
+def check(name, good, why=''): print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({why!r})'), flush=True)
+def report(data):
+    r = subprocess.run([sys.executable, '-B', f'{HERE}/report'], env=dict(os.environ, GUIDE_DATA=data), capture_output=True, text=True)
+    return r.stdout + r.stderr, r.returncode
+try:
+    out, rc = report(f'{T}/none'); check('report before the first run: says that there is no log', rc == 0 and 'no guide.log yet' in out and out.startswith('guide '), out)
+    old, new = f'{T}/data/old-one', f'{T}/data/tea-kitchen'; me = getpass.getuser()
+    for d in (old, new): os.makedirs(d)
+    open(f'{old}/guide.log', 'w').write('2026-01-01 10:00:00 OLD RUN\n'); os.utime(f'{old}/guide.log', (1, 1))
+    json.dump(dict(name='Tea Kitchen', chip='0123456789ABCDEF'), open(f'{new}/state.json', 'w'))
+    open(f'{new}/guide.log', 'w').write('2026-01-01 09:00:00 TOO OLD\n' * 80 + f'''2026-01-02 10:00:00 try 2: right mode
+2026-01-02 10:00:01 MAC address: 02:00:5e:10:20:30
+2026-01-02 10:00:02 Wi-Fi for the speaker: Cats & Dogs (5 GHz)
+2026-01-02 10:00:03 found at 10.11.12.13 (02-00-5e-10-20-30), fe80::1234:56ff:fe78:9abc
+2026-01-02 10:00:04 screen: Tea Kitchen joins Cats & Dogs (5 GHz) from HK Invoke_102030
+2026-01-02 10:00:05 root over adb at 192.168.43.1, chip 0123456789abcdef
+2026-01-02 10:00:06 STOP: no such file /home/somebody/x/speakers/tea-kitchen/config, user {me}
+2026-01-02 10:00:07 install.sh: exit 4
+''')
+    open(f'{new}/install.log', 'w').write('  OK    SSH\nPassword: hunter2hunter2\nMISSING  password: hunter2hunter2\nMISSING  process bluetoothd at 10.11.12.13\n')
+    before = {f: os.stat(f'{new}/{f}').st_mtime_ns for f in os.listdir(new)}; out, rc = report(f'{T}/data')
+    check('report: shows the last run and what went wrong', rc == 0 and all(w in out for w in ('try 2: right mode', 'install.sh: exit 4', '10:00:07', 'STOP: no such file', 'MISSING  process bluetoothd', 'at 192.168.43.1')), out)
+    check('report: only the newest speaker, only the end of its log, only error lines of the others', 'OLD RUN' not in out and out.count('TOO OLD') < 60 and 'OK    SSH' not in out, out)
+    left = [w for w in ('02:00:5e', '02-00-5e', 'Cats', '5 GHz', '10.11.12.13', 'fe80', '9abc', 'tea kitchen', 'tea-kitchen', '102030', '0123456789abcdef', 'somebody', f'user {me.lower()}', 'hunter2') if w.lower() in out.lower()]
+    check('report: no address, Wi-Fi name, speaker name, number, user name or password', not left, (left, out))
+    check('report: changes no file', before == {f: os.stat(f'{new}/{f}').st_mtime_ns for f in os.listdir(new)})
+finally: shutil.rmtree(T)
