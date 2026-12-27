@@ -290,12 +290,12 @@ def boot(tool):
         enter('Press Enter to see how.')
     show('Unplug the speaker\'s power. Leave its USB connected.',
          'Then, as often as it takes, without touching the keyboard:', '',
-         '  1. Hold reset.', '  2. Plug in the power.', '  3. Press mic-off 4 times.', '',
-         'The screen says whether it was the right mode. In the right mode, keep holding until it says LET GO.',
+         '  1. Hold reset, and keep it down the whole time.', '  2. Plug in the power.', '  3. As soon as the plug is in: 4 quick, separate presses of mic-off. Don\'t wait for the screen.', '',
+         'The speaker decides only after that. Don\'t unplug before the screen says so.', 'When it says RIGHT MODE, keep holding until it says LET GO.',
          'Never let go of reset while the power is in, until it says LET GO: that can delete what is installed on the speaker.')
     enter('Press Enter to begin.')
-    start, tries, right, last, gone, until = tool.size(), 0, False, None, None, 0
-    huge('READY', 'Power out first. Then hold reset, plug in, press mic-off 4 times.')
+    start, tries, right, last, gone, until, wait = tool.size(), 0, False, None, None, 0, False
+    huge('READY', 'Power out first. Then hold reset, plug in, and right away press mic-off 4 times, quickly.')
     while True:
         if tool.ready in tool.text(start):
             note(f'try {tries}: worked')
@@ -307,21 +307,27 @@ def boot(tool):
         if state != last:
             note(f'usb: {state}')
             if state == 'flash' and not right:
-                tries += 1; right = True
+                tries += not wait; right, wait, until = True, False, 0
                 note(f'try {tries}: right mode')
                 huge('RIGHT MODE\nKEEP HOLDING', 'Keep reset held until this says LET GO.')
-            elif state == 'rom' and not right:      # let go while the system starts, Harman's own reset would delete everything installed
-                tries += 1; until = now() + 8
-                note(f'try {tries}: wrong mode')
-                huge('WRONG MODE\nUNPLUG', 'It started normally. Unplug first, then let go of reset.')
+            elif state == 'rom' and not right:
+                # The power is in, no more. The button chip counts for a few seconds at most from then on: reset down all the
+                # time and exactly 4 presses of mic-off, or nothing. Then it turns the speaker off and on twice; that can take 16 s.
+                tries += 1; wait, until = True, now() + 25
+                note(f'try {tries}: the power is in')
+                huge('KEEP HOLDING\nDON\'T UNPLUG', 'Already pressed 4 times? Press nothing more. Keep reset held and wait. This takes up to 25 seconds.')
             last, gone = state, now()
         if right and state is None and now() - gone > 12:
             right, until = False, now() + 8
             note(f'try {tries}: right mode, but it did not get through')
             huge('IT DROPPED\nUNPLUG', 'The boot did not finish. Unplug first, then let go of reset.')
-        if until and now() > until:
+        if until and now() > until and wait:
+            wait, until = False, now() + 10
+            note(f'try {tries}: it started normally')
+            huge('NOT YET\nUNPLUG', 'Reset slipped, or it was not exactly 4 presses in time. Unplug first, then let go of reset.')
+        elif until and now() > until:
             until = 0
-            huge('READY', 'Power out first. Then hold reset, plug in, press mic-off 4 times.')
+            huge('READY', 'Power out first. Then hold reset, plug in, and right away press mic-off 4 times, quickly.')
         time.sleep(.05 / SPEED)
 
 

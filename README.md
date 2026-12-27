@@ -55,7 +55,7 @@ Run the same command again to finish it.
 | What you see | What it means | What to do |
 |---|---|---|
 | "this computer does not have everything yet" | Programs or files are missing. Nothing was done to the speaker. | Get what the list names. |
-| The screen never says RIGHT MODE | The speaker started normally instead of in service mode. This often takes several tries. | Unplug the power and try again: hold reset, plug in, press mic-off 4 times. |
+| The screen never says RIGHT MODE | The chip behind the buttons did not get the sequence. Right after the power goes in, mic-off must be pressed exactly 4 times, quickly, while reset stays down. If reset slips even briefly, the count is lost. | Wait until the screen says NOT YET. Then unplug the power and try again. |
 | "the backup failed", "the backup's checksums do not match" | The backup cannot be used. Nothing was written to the speaker. | Run the command again. It makes a new backup. |
 | "the speaker refused the new system" | Nothing was erased. | Unplug power and USB, then plug the power back in. The speaker works as before. |
 | "the flash stopped before it finished" | The speaker's memory is only partly written. | Unplug nothing. Run the command again. |

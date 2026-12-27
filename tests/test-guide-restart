@@ -95,6 +95,25 @@ try:
     go(g.software_boot); r = go(None)
     check('first start for the backup: asks for the buttons without mentioning a failure', r.buttons and 'by itself' not in r.ask and 'Hold reset' in r.ask, r.why)
     check('the buttons: every READY screen says power out first, and never to let go of reset too early', 'Never let go of reset' in r.ask and r.ask.count("'READY'") == r.ask.count('Power out first') > 0, r.why)
+    def press(*steps):
+        """The buttons, with what USB shows at which second. Returns the big screens in order."""
+        g.st.clear(); g.st.update(name='Testbox', done=[]); g.why.clear(); shown, real, at = [], (builtins.input, g.huge), g.now() + 1
+        builtins.input = lambda p='': ''; g.huge = lambda text, *more: shown.append(text.replace('\n', ' '))
+        def seen():
+            t = g.now() - at; return ([None] + [s for a, s in steps if a <= t])[-1]
+        g.usb = lambda: None if seen() == 'done' else seen()
+        class T2(Tool):
+            def text(self, start=0): return self.ready if seen() == 'done' else ''
+        try:
+            with contextlib.redirect_stdout(io.StringIO()): g.boot(T2())
+        finally: builtins.input, g.huge = real
+        return shown
+    got = press((2, 'rom'), (6, None), (15, 'flash'), (17, 'rom'), (22, 'done'))
+    check('power in, then the presses: no screen says unplug in between', got == ['READY', 'KEEP HOLDING DON\'T UNPLUG', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
+    got = press((2, 'flash'), (4, 'rom'), (9, 'done'))
+    check('right mode straight away', got == ['READY', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
+    got = press((2, 'rom'), (6, None), (50, 'rom'), (54, None), (60, 'flash'), (62, 'done'))
+    check('a normal start: says so after the time for the presses, then the next try', got == ['READY', 'KEEP HOLDING DON\'T UNPLUG', 'NOT YET UNPLUG', 'READY', 'KEEP HOLDING DON\'T UNPLUG', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
     g.st.clear(); g.st.update(name='Testbox', ip='10.9.9.9', done=['backup', 'flash']); g.why.clear()
     try: got = g.setup_boot(Tool())
     except KeyError as e: got = repr(e)
