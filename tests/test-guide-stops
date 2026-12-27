@@ -8,7 +8,7 @@ GUIDE = f'{HERE}/speaker'
 T = tempfile.mkdtemp(prefix='test-guide-stops.')
 for d in ('ap/firmware', 'ap/build/image', 'ap/recon', 'ap/device/afterparty', 'bin', 'session', 'data'): os.makedirs(f'{T}/{d}')
 open(f'{T}/ap/device/afterparty/config.example', 'w').write(''.join(f'{k}="x"\n' for k in ('DEVICE_NAME', 'DHCP_HOSTNAME', 'TIMEZONE', 'SERVICE_SPOTIFY', 'SERVICE_AIRPLAY', 'SERVICE_SENDSPIN')))
-open(f'{T}/ap/firmware/83_IMAGE', 'w').write('harman'); open(f'{T}/ap/build/image/83_IMAGE', 'w').write('system'); open(f'{T}/key.pub', 'w').close()
+open(f'{T}/ap/firmware/83_IMAGE', 'w').write('harman'); open(f'{T}/ap/build/image/83_IMAGE', 'w').write('system'); subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', f'{T}/key'], check=True)
 # the installer: fails or works as FAKE_MODE says, and says like the real one whether it left adb open
 open(f'{T}/ap/install.sh', 'w').write('#!/bin/sh\necho "RUN $*" >> "$FAKE/installs"\n[ "$(cat "$FAKE/mode")" = ok ] && { echo "== Done"; exit 0; }\n'
     'echo "Web interface password (user admin): firstpass"\nexit 1\n'); os.chmod(f'{T}/ap/install.sh', 0o755)

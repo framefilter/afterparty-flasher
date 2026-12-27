@@ -18,8 +18,9 @@ stops = subprocess.Popen([f'{HERE}/tests/test-guide-stops', *sys.argv[1:]], stdi
 builder = subprocess.Popen(['bash', f'{HERE}/tests/build_image_test.sh'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 computer = subprocess.Popen([f'{HERE}/tests/test-ready'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 restart = subprocess.Popen([f'{HERE}/tests/test-guide-restart', *sys.argv[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+key = subprocess.Popen([f'{HERE}/tests/test-key'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 def small_images():
-  for title, part in (('the guide after the flash, network and installer simulated', wifi), ('restarting without buttons, simulated', restart), ('every stop, and running it again, all simulated', stops), ('the check, small made-up images', small), ('is this computer ready, on made-up computers', computer), ('building the changed system', builder)):
+  for title, part in (('the guide after the flash, network and installer simulated', wifi), ('restarting without buttons, simulated', restart), ('every stop, and running it again, all simulated', stops), ('the check, small made-up images', small), ('asking for the SSH key', key), ('is this computer ready, on made-up computers', computer), ('building the changed system', builder)):
     print(f'\n--- {title}'); out, seen = part.communicate()[0], 0
     for l in out.splitlines():
         if l.startswith('ok    '): result('PASS', l[6:]); seen += 1
@@ -182,7 +183,7 @@ else:
         check(FLASH[2], got == 'FLASH OK' and len(sent) == 1 and starts(10, new) and g.st.get('system') == 'early start' and open(f'{T}/nand/sent', 'rb').read() == first, got)
         fresh(); os.unlink(built); began = []
         g.ready = lambda: None      # has its own tests: tests/test-ready
-        open(f'{T}/key.pub', 'w').close(); json.dump(dict(key=f'{T}/key.pub'), open(f'{T}/data/settings.json', 'w'))
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', f'{T}/key'], check=True); json.dump(dict(key=f'{T}/key.pub'), open(f'{T}/data/settings.json', 'w'))
         def backup_step(): began.append(1); raise KeyboardInterrupt
         g.backup = backup_step; argv, sys.argv = sys.argv, ['speaker']
         both = [guide(g.main, [f'Testbox {n}', n]) for n in '12']; sys.argv = argv

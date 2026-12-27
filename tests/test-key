@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Part of test-guide: asking for the SSH key. Made-up home folders and keys only; the user's own are not read."""
+import builtins, contextlib, importlib.machinery, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, types
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__))); T = tempfile.mkdtemp(prefix='test-key.')
+os.environ.update(GUIDE_TEST='1', GUIDE_ROOT=T, GUIDE_AP=T, GUIDE_DATA=f'{T}/data')
+loader = importlib.machinery.SourceFileLoader('guide', f'{HERE}/speaker')
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader('guide', loader)); loader.exec_module(g)
+fails = 0
+def check(name, good, why=''):
+    global fails; fails += not good
+    print(('ok    ' if good else 'FEHLER ') + name + ('' if good else f' ({why!r})'), flush=True)
+def home(name, *keys, ssh=True):
+    h = f'{T}/{name}'; os.makedirs(h + '/.ssh' if ssh else h)
+    for file, kind, secret in keys: subprocess.run(['ssh-keygen', '-q', '-t', kind, '-N', secret, '-f', f'{h}/{file}'], check=True)
+    g.user = types.SimpleNamespace(pw_dir=h, pw_name='test', pw_uid=os.getuid(), pw_gid=os.getgid()); return h
+def ask(*answers):
+    """what is saved, what the screen says"""
+    shutil.rmtree(f'{T}/data', ignore_errors=True); os.makedirs(f'{T}/data'); g.settings.clear(); left, out = list(answers), io.StringIO()
+    real, builtins.input = builtins.input, lambda text='': left.pop(0)
+    try:
+        with contextlib.redirect_stdout(out): g.pick_key()
+    except IndexError: return None, out.getvalue()
+    finally: builtins.input = real
+    return json.load(open(f'{T}/data/settings.json'))['key'], out.getvalue()
+try:
+    h = home('mixed', ('.ssh/good', 'ed25519', ''), ('.ssh/locked', 'ed25519', 'secret'), ('.ssh/old', 'rsa', ''), ('other', 'ecdsa', ''))
+    key, out = ask('1'); check('a usable key is offered and taken', key == f'{h}/.ssh/good.pub', out)
+    check('keys with a passphrase or of another type are not offered', 'good.pub' in out and 'locked' not in out and '.ssh/old' not in out, out)
+    key, out = ask(f'{h}/.ssh/locked', '1'); check('typed key with a passphrase: says so and asks again', key == f'{h}/.ssh/good.pub' and 'it has a passphrase' in out, out)
+    key, out = ask('~/.ssh/old.pub', '1'); check('typed key of another type: says so and asks again', key == f'{h}/.ssh/good.pub' and 'not of the type' in out, out)
+    key, out = ask('/nowhere/key', '', '7', '1'); check('typed nonsense: says so and asks again', key == f'{h}/.ssh/good.pub' and 'no such key' in out, out)
+    key, out = ask('~/other'); check('a usable key from another folder is taken', key == f'{h}/other.pub', out)
+    h = home('empty', ssh=False); key, out = ask('1'); p = f'{h}/.ssh/invoke_speaker'
+    check('no key at all: creates one that can be used', key == p + '.pub' and g.key_problem(key) is None, out)
+    check('the new key is private and names nobody', os.stat(p).st_mode & 0o777 == 0o600 and os.stat(f'{h}/.ssh').st_mode & 0o777 == 0o700 and open(p + '.pub').read().split()[2:] == ['invoke-speaker'])
+    old = open(p).read(); key, out = ask('2'); check('creating again leaves the first one alone', key == p + '2.pub' and open(p).read() == old, out)
+finally: shutil.rmtree(T)
+sys.exit(fails > 0)
