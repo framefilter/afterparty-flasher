@@ -113,7 +113,7 @@ try:
     got = press((2, 'flash'), (4, 'rom'), (9, 'done'))
     check('right mode straight away', got == ['READY', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
     got = press((2, 'rom'), (6, None), (50, 'rom'), (54, None), (60, 'flash'), (62, 'done'))
-    check('a normal start: says so after the time for the presses, then the next try', got == ['READY', 'KEEP HOLDING DON\'T UNPLUG', 'NOT YET UNPLUG', 'READY', 'KEEP HOLDING DON\'T UNPLUG', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
+    check('a normal start: says so after the time for the presses, then the next try', got == ['READY', 'KEEP HOLDING DON\'T UNPLUG', 'DIDN\'T WORK UNPLUG', 'READY', 'KEEP HOLDING DON\'T UNPLUG', 'RIGHT MODE KEEP HOLDING', 'LET GO IT WORKED'], got)
     g.st.clear(); g.st.update(name='Testbox', ip='10.9.9.9', done=['backup', 'flash']); g.why.clear()
     try: got = g.setup_boot(Tool())
     except KeyError as e: got = repr(e)

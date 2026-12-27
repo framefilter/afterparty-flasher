@@ -324,7 +324,7 @@ def boot(tool):
         if until and now() > until and wait:
             wait, until = False, now() + 10
             note(f'try {tries}: it started normally')
-            huge('NOT YET\nUNPLUG', 'Reset slipped, or it was not exactly 4 presses in time. Unplug first, then let go of reset.')
+            huge('DIDN\'T WORK\nUNPLUG', 'Unplug the power, then let go of reset. Then try again. Reset slipped, or it was not exactly 4 presses.')
         elif until and now() > until:
             until = 0
             huge('READY', 'Power out first. Then hold reset, plug in, and right away press mic-off 4 times, quickly.')
