@@ -47,7 +47,8 @@ follows straight after the flash, and why the guide warns you if you stop in bet
 ## What the guide uses from Afterparty
 
 Afterparty comes ready-made, as one signed package with its installer, in `afterparty/` (or set `GUIDE_AP`). Nothing has to be built.
-Get it with `git clone https://github.com/framefilter/afterparty` in this folder, and put the package and its `.sig` in `afterparty/dist/`.
+Get it with `git clone https://github.com/framefilter/afterparty` in this folder. Then download the
+package and its `.sig` from [its releases](https://github.com/framefilter/afterparty/releases) and put both in `afterparty/dist/`.
 The guide uses this and nothing else:
 
 | In `afterparty/` | What must stay as it is |

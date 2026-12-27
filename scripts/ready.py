@@ -14,6 +14,7 @@ RELEASES = 'https://github.com/coggy9/HKHacking/releases/tag/'
 ZIP, STOCK = 'Harman.Kardon.INVOKE.Flashing.zip', '83_IMAGE'
 FILES = {ZIP: ('HarmanFlash', 'e47dc15d64a37c0b5226860290bfa5365f98cc6e595a5f23a2f3a7c6e7108d47'),
          STOCK: ('StockRoot', 'f59d0a56f5d3d4cc90b146e2433ec32da36239e6c4373813d57fe92e19326cc7')}
+AFTERPARTY = 'https://github.com/framefilter/afterparty'
 BUSYBOX = '5fc83ab6cd37841b8d73e07bf3cd8af47ae5af56c93fe085b2db91e0d1f4207b'      # Harman's, from the flashing tool's 82_IMAGE
 RULES = '99-invoke-marvell.rules'
 # program: package on Fedora, on Debian and Ubuntu
@@ -120,12 +121,12 @@ def prepare(root, data):
 def afterparty(ap):
     """What is missing of Afterparty, the software that goes on the speaker: a ready-made, signed package and its installer."""
     if not all(os.path.exists(f'{ap}/{f}') for f in ('install.sh', 'scripts/verify-release.py', 'docs/release-key.pub')):
-        yield f'Afterparty, the software for the speaker. It comes with this guide and belongs in {ap}. Download the guide again.'; return
+        yield f'Afterparty, the software for the speaker. Get it with:\ngit clone {AFTERPARTY} "{ap}"'; return
     found = sorted(glob.glob(f'{ap}/dist/afterparty-*-invoke.tar.gz'))
     if len(found) > 1:
         yield f'One Afterparty package. There are {len(found)} in {ap}/dist: ' + ', '.join(map(os.path.basename, found)) + '. Keep only the newest.'; return
     if not found or not os.path.exists(found[0] + '.sig'):
-        yield f'The Afterparty package (afterparty-...-invoke.tar.gz and the same name with .sig). It belongs in {ap}/dist. Download it again.'; return
+        yield f'The Afterparty package (afterparty-...-invoke.tar.gz and the same name with .sig). Download both:\n{AFTERPARTY}/releases\nand put them in {ap}/dist/'; return
     with open(f'{ap}/docs/release-key.pub') as f: key = next((l.strip() for l in f if l.strip() and not l.startswith('#')), '')
     r = subprocess.run([sys.executable, '-I', f'{ap}/scripts/verify-release.py', key, found[0], found[0] + '.sig'],
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

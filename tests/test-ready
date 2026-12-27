@@ -54,7 +54,7 @@ sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest() if os.path.exis
 def nothing_there():
     c = Computer('bare', lack=PROGRAMS, files=(), rules=False, afterparty=False); rc, out = c.run()
     want = ('dnf install', 'android-tools', 'nmap', 'NetworkManager', 'socat', 'squashfs-tools', ZIP, STOCK, 'HKHacking/releases/tag/HarmanFlash',
-            'HKHacking/releases/tag/StockRoot', 'udev', 'Afterparty')
+            'HKHacking/releases/tag/StockRoot', 'udev', 'git clone https://github.com/framefilter/afterparty')
     check('bare computer: everything missing in one list', rc == 1 and all(w in out for w in want), f'{rc} {[w for w in want if w not in out]} {out}')
     check('bare computer: nothing was downloaded or made', not os.listdir(f'{c.d}/root/firmware') and not os.path.exists(f'{c.d}/root/build') and not os.listdir(f'{c.d}/data'), out)
     check('one install command, not several', out.count('dnf install') == 1, out)
@@ -78,6 +78,7 @@ def package():
     p = glob.glob(f'{ok.d}/ap/dist/*.gz')[0]
     with open(p, 'ab') as f: f.write(b'x')
     rc, out = ok.run(); check('changed package: refused', rc == 1 and 'not genuine' in out, out)
+    rc, out = Computer('nopackage', files=(), packages=()).run(); check('package missing: says where to get it', rc == 1 and 'afterparty/releases' in out and 'dist' in out, out)
     rc, out = Computer('otherdevice', files=(), packages=(('afterparty-v1.0.0-invoke.tar.gz', 'other'),)).run(); check('package for another device: refused', rc == 1 and 'not genuine' in out, out)
     rc, out = Computer('two', files=(), packages=tuple((f'afterparty-v1.0.{i}-invoke.tar.gz', 'invoke') for i in (0, 1))).run(); check('two packages: asks to keep one', rc == 1 and 'Keep only' in out, out)
 def space():
