@@ -14,9 +14,9 @@ You need a PC with Linux (64-bit Intel or AMD), Wi-Fi and NetworkManager. The li
 **Flashing can brick the speaker.** The guide makes a full backup first. It is the only copy of the speaker's own keys and
 calibration, so keep it.
 
-**Status:** Backup, flash, Wi-Fi and install have each worked on a real speaker. With Home Assistant, the guide now installs first
-and then puts the speaker on the Wi-Fi; that order has not been run in one go on a real speaker yet. `./test-guide` runs all tests
-without a speaker and lists what is not tested.
+**Status:** The whole guide has worked on a real speaker with Home Assistant, from backup to finished install. Using the speaker on
+its own, without Home Assistant, has not been tried on a real speaker yet. `./test-guide` runs all tests without a speaker and
+lists what is not tested.
 
 ## Harman's files
 
